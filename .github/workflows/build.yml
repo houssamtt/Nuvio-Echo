@@ -41,7 +41,10 @@ jobs:
 
       - name: Configure local.properties
         run: |
-          : > local.properties
+          {
+            echo "NUVIO_SUPABASE_URL=https://api.nuvio.tv"
+            echo "NUVIO_SUPABASE_ANON_KEY=sb_publishable_1Clq8rlTVACkdcZuqr6_AD__xUUC_EN"
+          } > local.properties
           if [ -d "DV7/libdovi" ]; then
             {
               echo "DOVI_NATIVE_ENABLED=true"
