@@ -1,0 +1,70 @@
+name: Build Nuvio Echo APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Install Android SDK components
+        run: |
+          SDKMANAGER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          fi
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;29.0.14206865" \
+            "cmake;3.22.1"
+
+      - name: Configure local.properties
+        run: |
+          : > local.properties
+          if [ -d "DV7/libdovi" ]; then
+            {
+              echo "DOVI_NATIVE_ENABLED=true"
+              echo "DOVI_EXTRACTOR_HOOK_READY=true"
+              echo "DOVI_ENABLE_REAL_LINK=true"
+              echo "DOVI_LIBDOVI_PREBUILT_ROOT=DV7/libdovi"
+            } >> local.properties
+            echo "DV7/libdovi found — native Dolby Vision bridge enabled."
+          else
+            echo "DV7/libdovi not found — building without native Dolby Vision bridge."
+          fi
+
+      - name: Build Full Beta APKs
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleFullBeta --no-daemon --stacktrace
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v7
+        with:
+          name: nuvio-echo-apks
+          path: app/build/outputs/apk/full/beta/*.apk
+          if-no-files-found: error
+          retention-days: 30
