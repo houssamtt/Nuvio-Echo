@@ -5,7 +5,6 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
-import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,11 +44,16 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -74,13 +78,10 @@ import com.nuvio.tv.domain.model.CollectionFolder
 import com.nuvio.tv.domain.model.FolderViewMode
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.ui.components.LoadingIndicator
-import com.nuvio.tv.ui.newlook.Glide
 import com.nuvio.tv.ui.newlook.glassSurface
 import com.nuvio.tv.ui.newlook.home.AmbientPageWash
 import com.nuvio.tv.ui.newlook.home.Artwork
 import com.nuvio.tv.ui.newlook.home.DetailsLine
-import com.nuvio.tv.ui.newlook.home.HeroSlide
-import com.nuvio.tv.ui.newlook.home.HeroWindow
 import com.nuvio.tv.ui.newlook.home.LocalNewLookCardRadius
 import com.nuvio.tv.ui.newlook.home.NewLookCard
 import com.nuvio.tv.ui.newlook.home.NewLookDimens
@@ -95,26 +96,23 @@ import com.nuvio.tv.ui.screens.home.key
 import com.nuvio.tv.ui.theme.NuvioTheme
 import com.nuvio.tv.ui.util.contentTextDirection
 import com.nuvio.tv.ui.util.localizedContentType
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-/** The folder's sides: rows start here, as Home's do beside its sidebar, and the hero lines up with them. */
+/** The folder's sides: rows start here, as Home's do beside its sidebar, and the header lines up with them. */
 private val FolderStart = 48.dp
 private val FolderEnd = 40.dp
-private val FolderTop = 22.dp
-private val FolderHeroHeight = 290.dp
-/** Rows: where a focused row's title rests, so its cards and details are on screen with what's above peeking. */
-private val FocusedRowTop = 214.dp
-private const val HERO_SLIDES = 6
-private const val HERO_ADVANCE_MS = 9_000L
+private val FolderTop = 20.dp
+/** Fixed top Follow-Layout panel height (folder title, focused logo/title, details, and synopsis). */
+private val FolderHeaderHeight = 236.dp
 /** Load the next page once focus is this close to a row's end. */
 private const val LOAD_MORE_AHEAD = 6
 
 /**
- * A collection folder in the new look, laid out as the collection's view mode says: rows (a small Home: a hero of
- * the folder's titles, then a row per source with Home's cards, which open out on focus) or tabs (a tab per source
- * over a grid of its posters, with the focused title's details beside it). The page takes on the colours of
- * whatever has focus.
+ * A collection folder in the new look: rows mode shows a pinned Follow-Layout synopsis header for the focused
+ * title above scrollable rows (with explicit D-pad row stepping), while tabs mode shows a tab per source over a
+ * poster grid with the focused title's details beside it.
  */
 @Composable
 fun FolderDetailScreen(
@@ -174,11 +172,7 @@ fun FolderDetailScreen(
                     dims = dims,
                     isItemWatched = isItemWatched,
                     onWash = { washUrl = it },
-                    onOpen = open,
-                    onWatchNow = { item, addon ->
-                        HeroBackdropState.update(item.backdropUrl)
-                        onWatchNow(item.id, item.apiType, addon)
-                    }
+                    onOpen = open
                 )
             }
         }
@@ -193,7 +187,7 @@ fun FolderDetailScreen(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Rows
+// Rows (Follow Layout: pinned top synopsis header + scrollable rows with deterministic D-pad)
 // ---------------------------------------------------------------------------------------------
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -205,8 +199,7 @@ private fun FolderRows(
     dims: NewLookDimens,
     isItemWatched: (MetaPreview) -> Boolean,
     onWash: (String?) -> Unit,
-    onOpen: (MetaPreview, String) -> Unit,
-    onWatchNow: (MetaPreview, String) -> Unit
+    onOpen: (MetaPreview, String) -> Unit
 ) {
     val context = LocalContext.current
     val focusState by viewModel.rowsFocus.collectAsStateWithLifecycle()
@@ -218,185 +211,269 @@ private fun FolderRows(
         !tab.isAllTab && (tab.isLoading || tab.error != null || tab.catalogRow?.items?.isNotEmpty() == true)
     }
 
-    // The hero: the first few titles with art, taken in turn from each source so every source has a say.
-    val heroItems = remember(rows.map { it.catalogRow?.items?.size }) {
-        val lists = rows.mapNotNull { row -> row.catalogRow?.items?.filter { !it.background.isNullOrBlank() } }
-        buildList<MetaPreview> {
-            var i = 0
-            while (size < HERO_SLIDES && lists.any { i < it.size }) {
-                for (list in lists) {
-                    val item = list.getOrNull(i) ?: continue
-                    if (size < HERO_SLIDES && none { it.id == item.id }) add(item)
-                }
-                i++
-            }
-        }
-    }
-    val slides = remember(heroItems) { heroItems.map { it.toHeroSlide(context) } }
-    var slide by remember { mutableIntStateOf(0) }
-    if (slide >= slides.size) slide = 0
-    var heroButton by remember { mutableStateOf<Int?>(null) }
-    LaunchedEffect(slides.size, heroButton) {
-        // Turns by itself, but holds still while one of its pills has focus.
-        if (slides.size < 2 || heroButton != null) return@LaunchedEffect
-        while (true) {
-            delay(HERO_ADVANCE_MS)
-            slide = (slide + 1) % slides.size
-        }
-    }
+    fun rowKeyFor(index: Int, tab: FolderTab): String =
+        tab.catalogRow?.key() ?: "row_${index}_${tab.label}"
+
+    fun isRowFocusable(tab: FolderTab): Boolean =
+        (tab.catalogRow?.items?.isNotEmpty() == true) || tab.isLoading
 
     var focusedItem by remember { mutableStateOf<MetaPreview?>(null) }
-    val washUrl = focusedItem?.backdropUrl ?: slides.getOrNull(slide)?.backdrop
-    LaunchedEffect(washUrl) { onWash(washUrl) }
+    val activeItem = focusedItem ?: rows.firstNotNullOfOrNull { it.catalogRow?.items?.firstOrNull() }
+    LaunchedEffect(activeItem?.backdropUrl) { onWash(activeItem?.backdropUrl) }
 
-    val watchFocus = remember { FocusRequester() }
-    val moreFocus = remember { FocusRequester() }
     val itemRequesters = remember { HashMap<String, FocusRequester>() }
     fun requester(rowKey: String, index: Int) = itemRequesters.getOrPut("$rowKey#$index") { FocusRequester() }
+
     val columnState = rememberLazyListState(
-        initialFirstVisibleItemIndex = focusState.pageIndex,
-        initialFirstVisibleItemScrollOffset = focusState.pageOffset
+        initialFirstVisibleItemIndex = focusState.pageIndex.coerceAtLeast(0),
+        initialFirstVisibleItemScrollOffset = 0
     )
     val rowStates = remember { HashMap<String, LazyListState>() }
-    val itemsBeforeRows = 1 + if (slides.isNotEmpty()) 1 else 0
-    val rowTopPx = with(LocalDensity.current) { FocusedRowTop.roundToPx() }
+    var currentRowIndex by remember { mutableIntStateOf(0) }
+    var navJob by remember { mutableStateOf<Job?>(null) }
 
-    /** The page scrolls only where the folder says, as Home's does: the top for the hero, a set place for a row. */
-    fun pinRow(rowIndex: Int) {
-        val lazyIndex = itemsBeforeRows + rowIndex
-        scope.launch {
-            val info = columnState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == lazyIndex }
-            if (info != null) {
-                val distance = (info.offset - rowTopPx).toFloat()
-                if (kotlin.math.abs(distance) > 1f) columnState.animateScrollBy(distance, Glide.scroll)
-            } else {
-                columnState.scrollToItem(lazyIndex, -rowTopPx)
+    fun findReachableRow(from: Int, step: Int): Int? {
+        var idx = from + step
+        while (idx in rows.indices) {
+            if (isRowFocusable(rows[idx])) return idx
+            idx += step
+        }
+        return null
+    }
+
+    fun moveToRow(step: Int) {
+        val targetRowIndex = findReachableRow(currentRowIndex, step) ?: return
+        val targetTab = rows[targetRowIndex]
+        val targetRowKey = rowKeyFor(targetRowIndex, targetTab)
+        val targetItems = targetTab.catalogRow?.items.orEmpty()
+        val targetListState = rowStates[targetRowKey]
+        val targetItemIndex = if (targetItems.isEmpty()) {
+            0
+        } else {
+            val candidate = targetListState?.firstVisibleItemIndex ?: focusState.rowStarts[targetRowKey] ?: 0
+            candidate.coerceIn(0, targetItems.lastIndex)
+        }
+
+        currentRowIndex = targetRowIndex
+        targetItems.getOrNull(targetItemIndex)?.let { focusedItem = it }
+
+        navJob?.cancel()
+        navJob = scope.launch {
+            columnState.animateScrollToItem(targetRowIndex)
+            repeat(20) {
+                withFrameNanos { }
+                if (runCatching { requester(targetRowKey, targetItemIndex).requestFocus() }.getOrDefault(false)) {
+                    return@launch
+                }
+            }
+            if (targetItemIndex != 0) {
+                targetListState?.scrollToItem(0)
+                repeat(10) {
+                    withFrameNanos { }
+                    if (runCatching { requester(targetRowKey, 0).requestFocus() }.getOrDefault(false)) {
+                        return@launch
+                    }
+                }
             }
         }
     }
-    fun showTop() {
-        scope.launch {
-            if (columnState.firstVisibleItemIndex > 0 || columnState.firstVisibleItemScrollOffset > 0) {
-                columnState.animateScrollToItem(0)
-            }
-        }
-    }
 
-    // Opening: the hero's Watch Now (or the first card when nothing has art). Back from a title: the card it was on.
-    val firstRowKey = rows.firstOrNull()?.catalogRow?.key()
-    LaunchedEffect(Unit) {
-        val saved = focusState.rowKey
+    // Opening: focus the first card (or the saved card when returning from a title's details page).
+    val savedRowKey = focusState.rowKey
+    val firstFocusableIdx = rows.indexOfFirst { isRowFocusable(it) }
+    val firstRowKey = if (firstFocusableIdx >= 0) rowKeyFor(firstFocusableIdx, rows[firstFocusableIdx]) else null
+    var didInitialFocus by remember { mutableStateOf(false) }
+
+    LaunchedEffect(rows.size, firstRowKey, savedRowKey) {
+        if (didInitialFocus || rows.isEmpty()) return@LaunchedEffect
+        if (savedRowKey != null) {
+            val savedRowIdx = rows.indices.firstOrNull { idx -> rowKeyFor(idx, rows[idx]) == savedRowKey }
+            if (savedRowIdx != null) {
+                currentRowIndex = savedRowIdx
+                columnState.scrollToItem(savedRowIdx)
+            }
+        } else if (firstFocusableIdx >= 0) {
+            currentRowIndex = firstFocusableIdx
+        }
         repeat(40) {
             withFrameNanos { }
             val target = when {
-                saved != null -> itemRequesters["$saved#${focusState.itemIndex}"]
-                slides.isNotEmpty() -> watchFocus
-                firstRowKey != null -> itemRequesters["$firstRowKey#0"]
+                savedRowKey != null -> requester(savedRowKey, focusState.itemIndex.coerceAtLeast(0))
+                firstRowKey != null -> requester(firstRowKey, 0)
                 else -> null
             }
-            if (target != null && runCatching { target.requestFocus() }.getOrDefault(false)) return@LaunchedEffect
+            if (target != null && runCatching { target.requestFocus() }.getOrDefault(false)) {
+                didInitialFocus = true
+                return@LaunchedEffect
+            }
         }
-        // The saved card is gone (the source changed): start from the top instead.
-        runCatching {
-            if (slides.isNotEmpty()) watchFocus.requestFocus() else firstRowKey?.let { itemRequesters["$it#0"]?.requestFocus() }
+        if (firstRowKey != null && runCatching { requester(firstRowKey, 0).requestFocus() }.getOrDefault(false)) {
+            didInitialFocus = true
         }
     }
 
-    CompositionLocalProvider(LocalBringIntoViewSpec provides NoBringIntoView) {
-        LazyColumn(
-            state = columnState,
-            modifier = Modifier.fillMaxSize().focusRestorer(),
-            contentPadding = PaddingValues(top = FolderTop, bottom = 320.dp)
-        ) {
-            item(key = "header", contentType = "header") {
-                FolderTitle(
-                    folder = folder,
-                    collectionTitle = uiState.collectionTitle,
-                    modifier = Modifier.padding(start = FolderStart, end = FolderEnd, bottom = 14.dp)
-                )
-            }
-            if (slides.isNotEmpty()) {
-                item(key = "hero", contentType = "hero") {
-                    val heroItem = heroItems.getOrNull(slide)
-                    HeroWindow(
-                        slides = slides,
-                        index = slide,
-                        focusedButton = heroButton,
-                        watchFocus = watchFocus,
-                        moreFocus = moreFocus,
-                        trailerUrl = null,
-                        trailerAudioUrl = null,
-                        muted = true,
-                        onTrailerEnded = {},
-                        onButtonFocused = {
-                            heroButton = it
-                            focusedItem = null
-                            showTop()
-                        },
-                        onWatchNow = { heroItem?.let { onWatchNow(it, addonFor(rows, it)) } },
-                        onMoreInfo = { heroItem?.let { onOpen(it, addonFor(rows, it)) } },
-                        modifier = Modifier
-                            .padding(start = FolderStart, end = FolderEnd, bottom = 26.dp)
-                            .fillMaxWidth()
-                            .height(FolderHeroHeight)
-                            // Focus leaving the pills: the hero turns again.
-                            .onFocusChanged { if (!it.hasFocus) heroButton = null }
-                            // Left from Watch Now and Right from More Info turn the carousel, as on Home.
-                            .onPreviewKeyEvent { event ->
-                                if (event.type != KeyEventType.KeyDown || slides.size < 2) return@onPreviewKeyEvent false
-                                when {
-                                    event.key == Key.DirectionLeft && heroButton == 0 -> {
-                                        slide = (slide - 1 + slides.size) % slides.size
-                                        true
+    Column(modifier = Modifier.fillMaxSize()) {
+        FolderFocusHeader(
+            folder = folder,
+            collectionTitle = uiState.collectionTitle,
+            item = activeItem,
+            modifier = Modifier.fillMaxWidth().height(FolderHeaderHeight)
+        )
+        CompositionLocalProvider(LocalBringIntoViewSpec provides NoBringIntoView) {
+            LazyColumn(
+                state = columnState,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                contentPadding = PaddingValues(top = 4.dp, bottom = 180.dp)
+            ) {
+                rows.forEachIndexed { rowIndex, tab ->
+                    val catalogRow = tab.catalogRow
+                    val rowKey = rowKeyFor(rowIndex, tab)
+                    item(key = "row_$rowKey", contentType = "row") {
+                        val listState = rowStates.getOrPut(rowKey) {
+                            val start = if (focusState.rowKey == rowKey) focusState.itemIndex else focusState.rowStarts[rowKey] ?: 0
+                            LazyListState(firstVisibleItemIndex = start.coerceAtLeast(0))
+                        }
+                        FolderRow(
+                            title = rowTitle(tab, uiState.catalogTypeSuffixEnabled, context),
+                            tab = tab,
+                            rowKey = rowKey,
+                            dims = dims,
+                            openDelayMs = openDelayMs,
+                            listState = listState,
+                            requester = ::requester,
+                            isItemWatched = isItemWatched,
+                            onRowFocused = { currentRowIndex = rowIndex },
+                            onMoveRow = ::moveToRow,
+                            onFocused = { index, item ->
+                                currentRowIndex = rowIndex
+                                focusedItem = item
+                                scope.launch {
+                                    if (columnState.firstVisibleItemIndex != rowIndex || columnState.firstVisibleItemScrollOffset != 0) {
+                                        columnState.animateScrollToItem(rowIndex)
                                     }
-                                    event.key == Key.DirectionRight && heroButton == 1 -> {
-                                        slide = (slide + 1) % slides.size
-                                        true
-                                    }
-                                    else -> false
                                 }
-                            }
-                    )
+                                viewModel.onItemFocused(item)
+                                viewModel.saveRowsFocus(
+                                    FolderRowsFocus(
+                                        rowKey = rowKey,
+                                        itemIndex = index,
+                                        pageIndex = rowIndex,
+                                        pageOffset = 0,
+                                        rowStarts = rowStates.mapValues { it.value.firstVisibleItemIndex }
+                                    )
+                                )
+                                val row = tab.catalogRow
+                                if (row != null && row.hasMore && !row.isLoading && index >= row.items.size - LOAD_MORE_AHEAD) {
+                                    viewModel.loadMoreForCatalog(row.catalogId, row.addonId, row.apiType)
+                                }
+                            },
+                            onClick = { item -> onOpen(item, catalogRow?.addonBaseUrl.orEmpty()) },
+                            onLongClick = { item -> viewModel.posterOptions.show(item, catalogRow?.addonBaseUrl.orEmpty()) }
+                        )
+                    }
                 }
             }
-            rows.forEachIndexed { rowIndex, tab ->
-                val catalogRow = tab.catalogRow
-                val rowKey = catalogRow?.key() ?: "row_${rowIndex}_${tab.label}"
-                item(key = "row_$rowKey", contentType = "row") {
-                    val listState = rowStates.getOrPut(rowKey) {
-                        // Back from a title: the row it came from starts on its card, so the card can take focus.
-                        val start = if (focusState.rowKey == rowKey) focusState.itemIndex else focusState.rowStarts[rowKey] ?: 0
-                        LazyListState(firstVisibleItemIndex = start)
+        }
+    }
+}
+
+/** Fixed top panel displaying the focused title's backdrop, logo/name, details, and synopsis. */
+@Composable
+private fun FolderFocusHeader(
+    folder: CollectionFolder,
+    collectionTitle: String,
+    item: MetaPreview?,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    Box(modifier = modifier) {
+        val backdrop = item?.backdropUrl
+        if (!backdrop.isNullOrBlank()) {
+            AsyncImage(
+                model = backdrop,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                alignment = Alignment.TopCenter,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .fillMaxWidth(0.68f)
+                    .fillMaxHeight()
+                    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                    .drawWithContent {
+                        drawContent()
+                        drawRect(
+                            brush = Brush.horizontalGradient(
+                                0f to Color.Transparent,
+                                0.42f to Color.Black.copy(alpha = 0.58f),
+                                1f to Color.Black.copy(alpha = 0.68f)
+                            ),
+                            blendMode = BlendMode.DstIn
+                        )
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                0f to Color.Black,
+                                0.65f to Color.Black,
+                                1f to Color.Transparent
+                            ),
+                            blendMode = BlendMode.DstIn
+                        )
                     }
-                    FolderRow(
-                        title = rowTitle(tab, uiState.catalogTypeSuffixEnabled, context),
-                        tab = tab,
-                        rowKey = rowKey,
-                        dims = dims,
-                        openDelayMs = openDelayMs,
-                        listState = listState,
-                        requester = ::requester,
-                        isItemWatched = isItemWatched,
-                        onFocused = { index, item ->
-                            focusedItem = item
-                            pinRow(rowIndex)
-                            viewModel.onItemFocused(item)
-                            viewModel.saveRowsFocus(
-                                FolderRowsFocus(
-                                    rowKey = rowKey,
-                                    itemIndex = index,
-                                    pageIndex = itemsBeforeRows + rowIndex,
-                                    pageOffset = -rowTopPx,
-                                    rowStarts = rowStates.mapValues { it.value.firstVisibleItemIndex }
-                                )
-                            )
-                            val row = tab.catalogRow
-                            if (row != null && row.hasMore && !row.isLoading && index >= row.items.size - LOAD_MORE_AHEAD) {
-                                viewModel.loadMoreForCatalog(row.catalogId, row.addonId, row.apiType)
-                            }
-                        },
-                        onClick = { item -> onOpen(item, catalogRow?.addonBaseUrl.orEmpty()) },
-                        onLongClick = { item -> viewModel.posterOptions.show(item, catalogRow?.addonBaseUrl.orEmpty()) }
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .fillMaxWidth(0.64f)
+                .fillMaxHeight()
+                .padding(start = FolderStart, end = 24.dp, top = FolderTop, bottom = 12.dp)
+        ) {
+            FolderTitle(folder = folder, collectionTitle = collectionTitle)
+            if (item != null) {
+                Spacer(modifier = Modifier.height(10.dp))
+                var logoFailed by remember(item.logo) { mutableStateOf(false) }
+                if (!item.logo.isNullOrBlank() && !logoFailed) {
+                    AsyncImage(
+                        model = item.logo,
+                        contentDescription = item.name,
+                        contentScale = ContentScale.Fit,
+                        alignment = Alignment.CenterStart,
+                        onError = { logoFailed = true },
+                        modifier = Modifier
+                            .height(46.dp)
+                            .widthIn(max = 300.dp)
+                    )
+                } else {
+                    Text(
+                        text = item.name,
+                        style = androidx.compose.ui.text.TextStyle(textDirection = item.name.contentTextDirection()),
+                        color = Color.White,
+                        fontSize = 26.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                DetailsLine(
+                    type = localizedContentType(context, item.apiType),
+                    genres = item.genres,
+                    year = item.releaseInfo,
+                    runtime = item.runtime,
+                    rating = item.imdbRating?.takeIf { it > 0f }?.let { String.format(java.util.Locale.US, "%.1f", it) },
+                    ratingIsImdb = true
+                )
+                val synopsis = item.description?.trim().orEmpty()
+                if (synopsis.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = synopsis,
+                        style = androidx.compose.ui.text.TextStyle(textDirection = synopsis.contentTextDirection()),
+                        color = Color.White.copy(alpha = 0.84f),
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -404,15 +481,15 @@ private fun FolderRows(
     }
 }
 
-/** The page only scrolls where the folder says; focus moving never drags it. */
+/** Vertical scrolling is driven explicitly by row navigation; horizontal focus moves never drag the column. */
 @OptIn(ExperimentalFoundationApi::class)
 private val NoBringIntoView = object : BringIntoViewSpec {
     override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float = 0f
 }
 
 /**
- * One source as a Home row: its name, then posters that open out after the expand delay while focused, with the
- * focused title's details under the row. The focused card is kept at the row's start, as on Home.
+ * One source row: its name, then posters that open out after the expand delay while focused.
+ * Vertical D-pad presses delegate to [onMoveRow] so every row is reachable even when off-screen.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -425,12 +502,16 @@ private fun FolderRow(
     listState: LazyListState,
     requester: (String, Int) -> FocusRequester,
     isItemWatched: (MetaPreview) -> Boolean,
+    onRowFocused: () -> Unit,
+    onMoveRow: (Int) -> Unit,
     onFocused: (Int, MetaPreview) -> Unit,
     onClick: (MetaPreview) -> Unit,
     onLongClick: (MetaPreview) -> Unit
 ) {
     var focusedIndex by remember { mutableStateOf<Int?>(null) }
     var openIndex by remember { mutableStateOf<Int?>(null) }
+    var focusedSkeleton by remember { mutableStateOf(false) }
+
     LaunchedEffect(focusedIndex) {
         openIndex = null
         val index = focusedIndex ?: return@LaunchedEffect
@@ -438,8 +519,39 @@ private fun FolderRow(
         if (openDelayMs > 0) delay(openDelayMs)
         openIndex = index
     }
+
     val titles = tab.catalogRow?.items.orEmpty()
-    Column(modifier = Modifier.fillMaxWidth().padding(bottom = dims.rowSpace)) {
+    LaunchedEffect(titles.isNotEmpty()) {
+        if (focusedSkeleton && titles.isNotEmpty()) {
+            repeat(8) {
+                withFrameNanos { }
+                if (runCatching { requester(rowKey, 0).requestFocus() }.getOrDefault(false)) {
+                    focusedSkeleton = false
+                    return@LaunchedEffect
+                }
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 18.dp)
+            .onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (event.key) {
+                    Key.DirectionDown -> {
+                        onMoveRow(1)
+                        true
+                    }
+                    Key.DirectionUp -> {
+                        onMoveRow(-1)
+                        true
+                    }
+                    else -> false
+                }
+            }
+    ) {
         Text(
             text = title,
             color = Color.White,
@@ -454,7 +566,7 @@ private fun FolderRow(
         CompositionLocalProvider(LocalBringIntoViewSpec provides remember(startPx, stepPx) { PinToStart(startPx, stepPx) }) {
             LazyRow(
                 state = listState,
-                modifier = Modifier.fillMaxWidth().height(dims.posterHeight).focusRestorer(),
+                modifier = Modifier.fillMaxWidth().height(dims.posterHeight),
                 contentPadding = PaddingValues(start = FolderStart, end = FolderEnd),
                 horizontalArrangement = Arrangement.spacedBy(dims.gap)
             ) {
@@ -463,7 +575,12 @@ private fun FolderRow(
                         SkeletonCard(
                             width = dims.posterWidth,
                             height = dims.posterHeight,
-                            onFocusChanged = {},
+                            onFocusChanged = { focused ->
+                                if (focused) {
+                                    focusedSkeleton = true
+                                    onRowFocused()
+                                }
+                            },
                             modifier = if (index == 0) Modifier.focusRequester(requester(rowKey, 0)) else Modifier
                         )
                     }
@@ -486,6 +603,7 @@ private fun FolderRow(
                             onLongClick = { onLongClick(item) },
                             onFocusChanged = { focused ->
                                 if (focused) {
+                                    focusedSkeleton = false
                                     focusedIndex = index
                                     onFocused(index, item)
                                 } else if (focusedIndex == index) {
@@ -496,21 +614,6 @@ private fun FolderRow(
                         )
                     }
                 }
-            }
-        }
-        // The focused title's details, under its row; the space is kept so rows don't jump.
-        Box(modifier = Modifier.height(dims.posterMeta).padding(start = FolderStart, top = 8.dp)) {
-            val item = focusedIndex?.let { titles.getOrNull(it) }
-            if (item != null) {
-                val context = LocalContext.current
-                DetailsLine(
-                    type = localizedContentType(context, item.apiType),
-                    genres = item.genres,
-                    year = item.releaseInfo,
-                    runtime = item.runtime,
-                    rating = item.imdbRating?.takeIf { it > 0f }?.let { String.format(java.util.Locale.US, "%.1f", it) },
-                    ratingIsImdb = true
-                )
             }
         }
     }
@@ -743,22 +846,3 @@ private fun rowTitle(tab: FolderTab, typeSuffix: Boolean, context: android.conte
     val type = localizedContentType(context, tab.rawType)
     return if (typeSuffix && tab.label != tab.typeLabel && type.isNotEmpty()) "${tab.label} · $type" else tab.label
 }
-
-/** The addon a hero title came from, for its details page to ask first. */
-private fun addonFor(rows: List<FolderTab>, item: MetaPreview): String =
-    rows.firstOrNull { tab -> tab.catalogRow?.items?.any { it.id == item.id } == true }?.catalogRow?.addonBaseUrl.orEmpty()
-
-private fun MetaPreview.toHeroSlide(context: android.content.Context): HeroSlide = HeroSlide(
-    key = id,
-    title = name,
-    backdrop = backdropUrl,
-    logo = logo,
-    typeLabel = localizedContentType(context, apiType),
-    genre = genres.firstOrNull(),
-    year = releaseInfo,
-    rating = imdbRating?.takeIf { it > 0f }?.let { String.format(java.util.Locale.US, "%.1f", it) },
-    ratingIsImdb = true,
-    description = description,
-    tag = null,
-    tagSeason = null
-)
