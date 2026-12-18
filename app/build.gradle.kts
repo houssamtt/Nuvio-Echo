@@ -266,13 +266,13 @@ android {
         }
         // Optimized build for testing on real TVs: release settings (R8, resource shrinking,
         // baseline profile) but signed with the debug keystore and installed as
-        // com.nuviobeta.tv so it upgrades the debug install in place, alongside stock Nuvio.
+        // com.nuviobeta.tv.fork so it installs alongside official Nuvio Echo and stock Nuvio.
         create("beta") {
             initWith(buildTypes.getByName("release"))
             signingConfig = signingConfigs.getByName("debug")
             isDebuggable = false
             buildConfigField("String", "SENTRY_ENVIRONMENT", buildConfigString("beta"))
-            buildConfigField("boolean", "IN_APP_UPDATES_ALLOWED", "true")
+            buildConfigField("boolean", "IN_APP_UPDATES_ALLOWED", "false")
             buildConfigField("String", "GITHUB_OWNER", buildConfigString("Laking22"))
             buildConfigField("String", "GITHUB_REPO", buildConfigString("Nuvio-Echo"))
             matchingFallbacks += "release"
@@ -371,7 +371,7 @@ androidComponents {
         variant.applicationId.set(if (isPlaystore) "com.nuvio.appdebug" else "com.nuviobeta.tv")
     }
     onVariants(selector().withBuildType("beta")) { variant ->
-        variant.applicationId.set("com.nuviobeta.tv")
+        variant.applicationId.set("com.nuviobeta.tv.fork")
     }
 }
 
