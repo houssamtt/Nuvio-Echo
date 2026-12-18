@@ -90,6 +90,7 @@ import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.ui.components.ContinueWatchingOptionsDialog
 import com.nuvio.tv.ui.newlook.LocalNewLookChrome
 import com.nuvio.tv.ui.screens.home.ContinueWatchingItem
+import com.nuvio.tv.ui.screens.home.HeroPreview
 import com.nuvio.tv.ui.screens.home.HomeEvent
 import com.nuvio.tv.ui.screens.home.HomeUiState
 import com.nuvio.tv.ui.screens.home.HomeViewModel
@@ -1597,6 +1598,7 @@ private fun RowCard(
             val typeLabel = preview.contentTypeText
                 ?: stringResource(if (isSeries) R.string.home_type_show else R.string.home_type_movie)
             val slide = remember(item, details, backdrop, logo, typeLabel) {
+                val (resolvedRating, resolvedRatingIsImdb) = resolveDisplayRating(preview, meta, details)
                 HeroSlide(
                     key = item.key,
                     title = item.title,
@@ -1605,8 +1607,8 @@ private fun RowCard(
                     typeLabel = typeLabel,
                     genre = preview.genres.firstOrNull() ?: meta?.genres?.firstOrNull() ?: details?.genres?.firstOrNull(),
                     year = yearOf(preview.yearText) ?: yearOf(meta?.releaseInfo) ?: yearOf(details?.year),
-                    rating = preview.imdbText ?: meta?.imdbRating?.let { String.format(java.util.Locale.US, "%.1f", it) },
-                    ratingIsImdb = meta?.id?.startsWith("tt") == true || meta?.imdbId != null,
+                    rating = resolvedRating,
+                    ratingIsImdb = resolvedRatingIsImdb,
                     description = preview.description ?: meta?.description ?: details?.overview,
                     tag = details?.tag,
                     tagSeason = details?.tagSeason
@@ -1757,8 +1759,7 @@ private fun RowMeta(row: NewLookRow, item: ModernCarouselItem, details: NewLookD
     val meta = item.metaPreview
     val isSeries = preview.isSeries
     val genres = preview.genres.list.ifEmpty { details?.genres.orEmpty() }
-    val rating = preview.imdbText ?: details?.rating?.takeIf { it > 0 }?.let { String.format(java.util.Locale.US, "%.1f", it) }
-    val ratingIsImdb = preview.imdbText != null && (meta?.id?.startsWith("tt") == true || meta?.imdbId != null)
+    val (rating, ratingIsImdb) = resolveDisplayRating(preview, meta, details)
     Column(verticalArrangement = Arrangement.spacedBy(6.dp * dims.posterScale)) {
         DetailsLine(
             type = stringResource(if (isSeries) R.string.home_type_show else R.string.home_type_movie),
@@ -1783,6 +1784,34 @@ private fun RowMeta(row: NewLookRow, item: ModernCarouselItem, details: NewLookD
             }
         }
     }
+}
+
+/**
+ * Prefers the live IMDb rating fetched by [NewLookEnricher] (or an addon's own rating when the title uses a real
+ * IMDb id). Only falls back to TMDB's score labeled as TMDB when no IMDb rating is available.
+ */
+private fun resolveDisplayRating(
+    preview: HeroPreview,
+    meta: MetaPreview?,
+    details: NewLookDetails?
+): Pair<String?, Boolean> {
+    val liveImdb = details?.imdbRating
+        ?.takeIf { it > 0.0 }
+        ?.let { String.format(java.util.Locale.US, "%.1f", it) }
+    val metaHasRealImdb = meta?.id?.startsWith("tt") == true || meta?.imdbId?.startsWith("tt") == true
+    val previewRating = preview.imdbText
+        ?.takeIf { text -> text.toDoubleOrNull()?.let { it > 0.0 } == true }
+    val metaImdb = meta?.imdbRating
+        ?.takeIf { it > 0f && metaHasRealImdb }
+        ?.let { String.format(java.util.Locale.US, "%.1f", it) }
+    val imdbScore = liveImdb
+        ?: previewRating?.takeIf { metaHasRealImdb }
+        ?: metaImdb
+    if (imdbScore != null) return imdbScore to true
+    val tmdbScore = previewRating
+        ?: details?.rating?.takeIf { it > 0.0 }?.let { String.format(java.util.Locale.US, "%.1f", it) }
+        ?: meta?.imdbRating?.takeIf { it > 0f }?.let { String.format(java.util.Locale.US, "%.1f", it) }
+    return tmdbScore to false
 }
 
 private val YearPattern = Regex("""\b(19|20)\d{2}\b""")
@@ -1816,4 +1845,3 @@ internal fun expansionPrefetchTarget(
     val series = apiType.equals("series", true) || apiType.equals("tv", true)
     return if (series) ExpansionTarget(apiType, "$itemId:1:1", 1, 1) else ExpansionTarget(apiType, itemId, null, null)
 }
-
