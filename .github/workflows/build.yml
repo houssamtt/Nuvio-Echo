@@ -40,11 +40,29 @@ jobs:
             "cmake;3.22.1"
 
       - name: Configure local.properties
+        env:
+          TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+          TRAKT_CLIENT_SECRET: ${{ secrets.TRAKT_CLIENT_SECRET }}
+          SIMKL_CLIENT_ID: ${{ secrets.SIMKL_CLIENT_ID }}
+          MDBLIST_CLIENT_ID: ${{ secrets.MDBLIST_CLIENT_ID }}
         run: |
           {
             echo "NUVIO_SUPABASE_URL=https://api.nuvio.tv"
             echo "NUVIO_SUPABASE_ANON_KEY=sb_publishable_1Clq8rlTVACkdcZuqr6_AD__xUUC_EN"
+            echo "INTRODB_API_URL=https://api.introdb.app/"
+            echo "IMDB_RATINGS_API_BASE_URL=https://seriesgraph.com/"
+            echo "IMDB_TAPFRAME_API_BASE_URL=https://imdb.tapframe.space/"
+            echo "SUPPORTERS_API_BASE_URL=https://nuvio.tv/"
+            echo "SUPPORT_URL=https://nuvio.tv/support"
+            echo "PLAYBACK_REPORTS_BASE_URL=https://nuvio.tv/"
+            echo "TRAKT_REDIRECT_URI=urn:ietf:wg:oauth:2.0:oob"
+            echo "SIMKL_APP_NAME=nuvio"
+            echo "USE_LOCAL_FFMPEG_DECODER=false"
           } > local.properties
+          if [ -n "$TRAKT_CLIENT_ID" ]; then echo "TRAKT_CLIENT_ID=$TRAKT_CLIENT_ID" >> local.properties; fi
+          if [ -n "$TRAKT_CLIENT_SECRET" ]; then echo "TRAKT_CLIENT_SECRET=$TRAKT_CLIENT_SECRET" >> local.properties; fi
+          if [ -n "$SIMKL_CLIENT_ID" ]; then echo "SIMKL_CLIENT_ID=$SIMKL_CLIENT_ID" >> local.properties; fi
+          if [ -n "$MDBLIST_CLIENT_ID" ]; then echo "MDBLIST_CLIENT_ID=$MDBLIST_CLIENT_ID" >> local.properties; fi
           if [ -d "DV7/libdovi" ]; then
             {
               echo "DOVI_NATIVE_ENABLED=true"
