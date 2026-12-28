@@ -157,14 +157,10 @@ fun TrailerPlayer(
     }
 
     // Configure player settings when acquired
-    LaunchedEffect(trailerPlayer, muted, cropToFill) {
+    LaunchedEffect(trailerPlayer, muted) {
         val player = trailerPlayer ?: return@LaunchedEffect
         player.volume = if (muted) 0f else 1f
-        player.videoScalingMode = if (cropToFill) {
-            C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
-        } else {
-            C.VIDEO_SCALING_MODE_SCALE_TO_FIT
-        }
+        player.videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
     }
 
     LaunchedEffect(isPlaying, trailerUrl, trailerAudioUrl, muted, trailerPlayer) {
@@ -189,15 +185,6 @@ fun TrailerPlayer(
                 player.stop()
                 player.clearMediaItems()
             }
-        }
-    }
-
-    LaunchedEffect(trailerPlayer, cropToFill) {
-        val player = trailerPlayer ?: return@LaunchedEffect
-        player.videoScalingMode = if (cropToFill) {
-            C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
-        } else {
-            C.VIDEO_SCALING_MODE_SCALE_TO_FIT
         }
     }
 
@@ -316,6 +303,9 @@ fun TrailerPlayer(
                             AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                         } else {
                             AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        }
+                        if (surfaceView) {
+                            setEnableComposeSurfaceSyncWorkaround(true)
                         }
                     }
                 },
