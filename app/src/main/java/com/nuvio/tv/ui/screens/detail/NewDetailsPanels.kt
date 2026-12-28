@@ -434,8 +434,8 @@ private fun EpisodeList(
             Spacer(Modifier.width(12.dp))
             Text(stringResource(R.string.nd_panel_hold_hint), color = NdText3, fontSize = 11.sp, modifier = Modifier.weight(1f))
             if (average != null) {
-                Text("★", color = Color(0xFFF5C518), fontSize = 13.sp)
-                Spacer(Modifier.width(4.dp))
+                ImdbLogoBadge(modifier = Modifier.size(width = 30.dp, height = 15.dp))
+                Spacer(Modifier.width(5.dp))
                 Text(String.format(java.util.Locale.US, "%.1f", average), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             }
         }
@@ -621,6 +621,21 @@ private fun episodeRating(state: MetaDetailsUiState, video: Video): Double? {
 }
 
 @Composable
+private fun ImdbLogoBadge(modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    AsyncImage(
+        model = remember(context) {
+            ImageRequest.Builder(context)
+                .data(R.raw.imdb_logo_2016)
+                .build()
+        },
+        contentDescription = "IMDb",
+        contentScale = ContentScale.Fit,
+        modifier = modifier
+    )
+}
+
+@Composable
 private fun EpisodeRow(
     video: Video,
     state: MetaDetailsUiState,
@@ -727,14 +742,14 @@ private fun EpisodeRow(
                 )
                 Text(parts.joinToString(" · "), color = NdText2, fontSize = 12.sp, modifier = Modifier.weight(1f))
                 episodeRating(state, video)?.let {
-                    Text("★", color = Color(0xFFF5C518), fontSize = 12.sp)
-                    Spacer(Modifier.width(3.dp))
+                    ImdbLogoBadge(modifier = Modifier.size(width = 26.dp, height = 13.dp))
+                    Spacer(Modifier.width(5.dp))
                     Text(String.format(java.util.Locale.US, "%.1f", it), color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
             video.overview?.takeIf { it.isNotBlank() }?.let {
                 Spacer(Modifier.height(6.dp))
-                Text(it, color = Color.White.copy(alpha = 0.72f), fontSize = 12.sp, lineHeight = 17.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                Text(it, color = Color.White.copy(alpha = 0.72f), fontSize = 12.sp, lineHeight = 17.sp)
             }
         }
     }
