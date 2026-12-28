@@ -1,6 +1,9 @@
 package com.nuvio.tv.ui.screens.detail
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
@@ -649,7 +652,16 @@ private fun EpisodeRow(
 ) {
     val context = LocalContext.current
     var focused by remember { mutableStateOf(false) }
+    var expanded by remember { mutableStateOf(false) }
     var bounds by remember { mutableStateOf(Rect.Zero) }
+    LaunchedEffect(focused) {
+        if (focused) {
+            delay(400L)
+            expanded = true
+        } else {
+            expanded = false
+        }
+    }
     val key = (video.season ?: 0) to (video.episode ?: 0)
     val progress = state.episodeProgressMap[key]
     val watched = key in state.watchedEpisodes || progress?.isCompleted() == true
@@ -658,6 +670,7 @@ private fun EpisodeRow(
             .fillMaxWidth()
             .onGloballyPositioned { bounds = it.boundsInRoot() }
             .then(if (focused) Modifier.detailGlassLens(EpisodeShape) else Modifier)
+            .animateContentSize(animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing))
             .ndClickable(
                 focusRequester = requester,
                 onFocusChanged = { focused = it },
@@ -749,7 +762,14 @@ private fun EpisodeRow(
             }
             video.overview?.takeIf { it.isNotBlank() }?.let {
                 Spacer(Modifier.height(6.dp))
-                Text(it, color = Color.White.copy(alpha = 0.72f), fontSize = 12.sp, lineHeight = 17.sp)
+                Text(
+                    it,
+                    color = Color.White.copy(alpha = 0.72f),
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    maxLines = if (expanded) Int.MAX_VALUE else 3,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }
