@@ -26,7 +26,7 @@ class ImdbEpisodeRatingsRepository @Inject constructor(
     private val tag = "ImdbEpisodeRatingsRepo"
     private val cacheTtlMs = 30L * 60L * 1000L
     private val cache = ConcurrentHashMap<String, CacheEntry>()
-    private val inFlight = mutableMapOf<String, kotlinx.coroutines.Deferred, Double>>>()
+    private val inFlight = mutableMapOf<String, kotlinx.coroutines.Deferred<kotlin.collections.Map<Pair<Int, Int>, Double>>>()
     private val inFlightMutex = Mutex()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
