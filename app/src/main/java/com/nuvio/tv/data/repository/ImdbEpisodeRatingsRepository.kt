@@ -26,7 +26,7 @@ class ImdbEpisodeRatingsRepository @Inject constructor(
     private val tag = "ImdbEpisodeRatingsRepo"
     private val cacheTtlMs = 30L * 60L * 1000L
     private val cache = ConcurrentHashMap<String, CacheEntry>()
-    private val inFlight = mutableMapOf<String, kotlinx.coroutines.Deferred<Map<Pair<Int, Int>, Double>>>()
+    private val inFlight = mutableMapOf<String, kotlinx.coroutines.Deferred, Double>>>()
     private val inFlightMutex = Mutex()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -81,33 +81,11 @@ class ImdbEpisodeRatingsRepository @Inject constructor(
         imdbId: String?,
         tmdbId: Int?
     ): Map<Pair<Int, Int>, Double> {
-        if (!imdbId.isNullOrBlank()) {
-            val primary = fetchFromImdbTapframe(imdbId)
-            if (primary.isNotEmpty()) return primary
-            Log.w(tag, "Primary episode ratings empty for imdbId=$imdbId, trying fallback.")
-        }
-
         if (tmdbId != null && tmdbId > 0) {
             return fetchFromSeriesGraph(tmdbId)
         }
 
         return emptyMap()
-    }
-
-    private suspend fun fetchFromImdbTapframe(imdbId: String): Map<Pair<Int, Int>, Double> {
-        // Builds without this server configured would only ever hit localhost and fail.
-        if (com.nuvio.tv.BuildConfig.IMDB_TAPFRAME_API_BASE_URL.isBlank()) return emptyMap()
-        return try {
-            val response = imdbTapframeApi.getSeasonRatings(imdbId)
-            if (!response.isSuccessful) {
-                Log.w(tag, "Failed primary season ratings for imdbId=$imdbId (${response.code()})")
-                return emptyMap()
-            }
-            toRatingsMap(response.body().orEmpty())
-        } catch (e: Exception) {
-            Log.w(tag, "Error fetching primary season ratings for imdbId=$imdbId", e)
-            emptyMap()
-        }
     }
 
     private suspend fun fetchFromSeriesGraph(tmdbId: Int): Map<Pair<Int, Int>, Double> {
