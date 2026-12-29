@@ -19,7 +19,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.IntSize
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -27,6 +29,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
@@ -127,7 +130,21 @@ fun TrailerPlayer(
     val currentOnProgressChanged by rememberUpdatedState(onProgressChanged)
     val currentOnRemoteKey by rememberUpdatedState(onRemoteKey)
     val currentMuted by rememberUpdatedState(muted)
-    val zoomScale = if (cropToFill) overscanZoom.coerceAtLeast(1f) else 1f
+    // autoCropLetterbox already removes burned-in black bars dynamically on TextureView;
+    // skipping the legacy 1.35f overscanZoom stops normal 16:9 trailers from losing ~26% of the frame.
+    val zoomScale = if (cropToFill && !autoCropLetterbox) overscanZoom.coerceAtLeast(1f) else 1f
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
+    var videoAspectRatio by remember(trailerUrl) { mutableFloatStateOf(0f) }
+    val containerAspectRatio = if (containerSize.width > 0 && containerSize.height > 0) {
+        containerSize.width.toFloat() / containerSize.height.toFloat()
+    } else {
+        0f
+    }
+    val fillScale = if (cropToFill && !surfaceView && videoAspectRatio > 0f && containerAspectRatio > 0f) {
+        maxOf(videoAspectRatio / containerAspectRatio, containerAspectRatio / videoAspectRatio)
+    } else {
+        1f
+    }
     var hasRenderedFirstFrame by remember(trailerUrl) { mutableStateOf(false) }
     val playerAlphaState = animateFloatAsState(
         targetValue = if (isPlaying && hasRenderedFirstFrame) 1f else 0f,
@@ -160,7 +177,7 @@ fun TrailerPlayer(
     LaunchedEffect(trailerPlayer, muted) {
         val player = trailerPlayer ?: return@LaunchedEffect
         player.volume = if (muted) 0f else 1f
-        player.videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
+        player.videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
     }
 
     LaunchedEffect(isPlaying, trailerUrl, trailerAudioUrl, muted, trailerPlayer) {
@@ -244,6 +261,15 @@ fun TrailerPlayer(
                 }
             }
 
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    val ratio = (videoSize.width * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
+                    if (ratio.isFinite() && ratio > 0f) {
+                        videoAspectRatio = ratio
+                    }
+                }
+            }
+
             override fun onRenderedFirstFrame() {
                 hasRenderedFirstFrame = true
                 currentOnFirstFrameRendered()
@@ -288,6 +314,13 @@ fun TrailerPlayer(
 
     if (trailerPlayer != null) {
         val videoView: @Composable () -> Unit = {
+            val targetResizeMode = when {
+                !cropToFill -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                surfaceView -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                // Keep TextureView fitted inside PlayerView and apply uniform center-crop via graphicsLayer
+                // so exo_content_frame never overflows past PlayerView bounds.
+                else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+            }
             AndroidView(
                 factory = { ctx ->
                     (LayoutInflater.from(ctx).inflate(if (surfaceView) R.layout.trailer_player_surface_view else R.layout.trailer_player_view, null) as PlayerView).apply {
@@ -299,11 +332,7 @@ fun TrailerPlayer(
                             currentOnRemoteKey(keyCode, event.action, event.repeatCount)
                         }
                         keepScreenOn = true
-                        resizeMode = if (cropToFill) {
-                            AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                        } else {
-                            AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        }
+                        resizeMode = targetResizeMode
                         if (surfaceView) {
                             setEnableComposeSurfaceSyncWorkaround(true)
                         }
@@ -314,23 +343,38 @@ fun TrailerPlayer(
                     if (view.player !== trailerPlayer) {
                         view.player = trailerPlayer
                     }
-                    view.resizeMode = if (cropToFill) {
-                        AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                    } else {
-                        AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    view.resizeMode = targetResizeMode
+                    val layoutKey = Triple(videoAspectRatio, targetResizeMode, containerSize)
+                    if (videoAspectRatio > 0f && view.tag != layoutKey) {
+                        view.tag = layoutKey
+                        (view.videoSurfaceView?.parent as? AspectRatioFrameLayout)?.setAspectRatio(videoAspectRatio)
+                        // Force an immediate re-measure/layout so Compose's AndroidView doesn't swallow
+                        // AspectRatioFrameLayout's requestLayout() after the video dimensions arrive.
+                        view.post {
+                            if (view.isAttachedToWindow && view.width > 0 && view.height > 0) {
+                                view.measure(
+                                    android.view.View.MeasureSpec.makeMeasureSpec(view.width, android.view.View.MeasureSpec.EXACTLY),
+                                    android.view.View.MeasureSpec.makeMeasureSpec(view.height, android.view.View.MeasureSpec.EXACTLY)
+                                )
+                                view.layout(view.left, view.top, view.right, view.bottom)
+                            }
+                        }
                     }
                 },
                 onRelease = { view ->
                     playerViewRef.value = null
+                    view.tag = null
                     view.player = null
                     view.keepScreenOn = false
                 },
                 modifier = modifier
+                    .onSizeChanged { containerSize = it }
                     .clipToBounds()
                     .graphicsLayer {
                         if (!surfaceView) alpha = playerAlphaState.value
-                        scaleX = zoomScale * letterboxZoomState.value
-                        scaleY = zoomScale * letterboxZoomState.value
+                        val totalScale = if (surfaceView) 1f else fillScale * zoomScale * letterboxZoomState.value
+                        scaleX = totalScale
+                        scaleY = totalScale
                     }
             )
         }
