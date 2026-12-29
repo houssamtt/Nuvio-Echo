@@ -1,5 +1,9 @@
 package com.nuvio.tv.ui.components
 
+import android.util.Log
+import android.view.LayoutInflater
+import android.view.TextureView
+import android.view.View
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -22,10 +26,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -33,18 +37,15 @@ import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import com.nuvio.tv.R
 import com.nuvio.tv.core.player.LetterboxDetector
 import com.nuvio.tv.core.player.LetterboxSampler
 import com.nuvio.tv.core.player.LetterboxTracker
 import com.nuvio.tv.core.player.LocalTrailerPlayerPool
 import com.nuvio.tv.core.player.TrailerPlayerPool
 import com.nuvio.tv.data.trailer.YoutubeChunkedDataSourceFactory
-import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.ui.PlayerView
-import android.util.Log
-import android.view.LayoutInflater
-import android.view.TextureView
-import com.nuvio.tv.R
 import kotlinx.coroutines.delay
 
 private const val TAG = "TrailerPlayer"
@@ -134,7 +135,10 @@ fun TrailerPlayer(
     // skipping the legacy 1.35f overscanZoom stops normal 16:9 trailers from losing ~26% of the frame.
     val zoomScale = if (cropToFill && !autoCropLetterbox) overscanZoom.coerceAtLeast(1f) else 1f
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
-    var videoAspectRatio by remember(trailerUrl) { mutableFloatStateOf(0f) }
+    // Keep these unkeyed so the listener inside DisposableEffect never writes to a stale state delegate
+    // when the pooled ExoPlayer instance is reused across trailerUrl changes.
+    var videoAspectRatio by remember { mutableFloatStateOf(0f) }
+    var hasRenderedFirstFrame by remember { mutableStateOf(false) }
     val containerAspectRatio = if (containerSize.width > 0 && containerSize.height > 0) {
         containerSize.width.toFloat() / containerSize.height.toFloat()
     } else {
@@ -145,7 +149,6 @@ fun TrailerPlayer(
     } else {
         1f
     }
-    var hasRenderedFirstFrame by remember(trailerUrl) { mutableStateOf(false) }
     val playerAlphaState = animateFloatAsState(
         targetValue = if (isPlaying && hasRenderedFirstFrame) 1f else 0f,
         animationSpec = tween(durationMillis = 300),
@@ -190,11 +193,13 @@ fun TrailerPlayer(
             .build()
         if (isPlaying && trailerUrl != null) {
             hasRenderedFirstFrame = false
+            videoAspectRatio = 0f
             player.loadTrailer(trailerUrl, trailerAudioUrl, muted)
             player.prepare()
             player.playWhenReady = true
         } else {
             hasRenderedFirstFrame = false
+            videoAspectRatio = 0f
             player.playWhenReady = false
             // Defer heavy stop and clear until focus settling/collapse has finished
             delay(150)
@@ -254,6 +259,14 @@ fun TrailerPlayer(
 
     DisposableEffect(activityLifecycleOwner, trailerPlayer) {
         val player = trailerPlayer ?: return@DisposableEffect onDispose {}
+        fun applyVideoSize(videoSize: VideoSize) {
+            if (videoSize.width > 0 && videoSize.height > 0) {
+                val ratio = (videoSize.width * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
+                if (ratio.isFinite() && ratio > 0f) {
+                    videoAspectRatio = ratio
+                }
+            }
+        }
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) {
@@ -262,15 +275,11 @@ fun TrailerPlayer(
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
-                if (videoSize.width > 0 && videoSize.height > 0) {
-                    val ratio = (videoSize.width * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
-                    if (ratio.isFinite() && ratio > 0f) {
-                        videoAspectRatio = ratio
-                    }
-                }
+                applyVideoSize(videoSize)
             }
 
             override fun onRenderedFirstFrame() {
+                applyVideoSize(player.videoSize)
                 hasRenderedFirstFrame = true
                 currentOnFirstFrameRendered()
             }
@@ -314,13 +323,10 @@ fun TrailerPlayer(
 
     if (trailerPlayer != null) {
         val videoView: @Composable () -> Unit = {
-            val targetResizeMode = when {
-                !cropToFill -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-                surfaceView -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                // Keep TextureView fitted inside PlayerView and apply uniform center-crop via graphicsLayer
-                // so exo_content_frame never overflows past PlayerView bounds.
-                else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-            }
+            // Keep exo_content_frame strictly fitted inside PlayerView so neither TextureView nor SurfaceView
+            // overflows past card bounds (which causes horizontal shifting on narrower Highlight cards).
+            // On TextureView, uniform center-crop filling is applied via Compose's centered graphicsLayer.
+            val targetResizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
             AndroidView(
                 factory = { ctx ->
                     (LayoutInflater.from(ctx).inflate(if (surfaceView) R.layout.trailer_player_surface_view else R.layout.trailer_player_view, null) as PlayerView).apply {
@@ -344,7 +350,7 @@ fun TrailerPlayer(
                         view.player = trailerPlayer
                     }
                     view.resizeMode = targetResizeMode
-                    val layoutKey = Triple(videoAspectRatio, targetResizeMode, containerSize)
+                    val layoutKey = Pair(videoAspectRatio, containerSize)
                     if (videoAspectRatio > 0f && view.tag != layoutKey) {
                         view.tag = layoutKey
                         (view.videoSurfaceView?.parent as? AspectRatioFrameLayout)?.setAspectRatio(videoAspectRatio)
@@ -353,12 +359,14 @@ fun TrailerPlayer(
                         view.post {
                             if (view.isAttachedToWindow && view.width > 0 && view.height > 0) {
                                 view.measure(
-                                    android.view.View.MeasureSpec.makeMeasureSpec(view.width, android.view.View.MeasureSpec.EXACTLY),
-                                    android.view.View.MeasureSpec.makeMeasureSpec(view.height, android.view.View.MeasureSpec.EXACTLY)
+                                    View.MeasureSpec.makeMeasureSpec(view.width, View.MeasureSpec.EXACTLY),
+                                    View.MeasureSpec.makeMeasureSpec(view.height, View.MeasureSpec.EXACTLY)
                                 )
                                 view.layout(view.left, view.top, view.right, view.bottom)
                             }
                         }
+                    } else if (videoAspectRatio == 0f) {
+                        view.tag = null
                     }
                 },
                 onRelease = { view ->
