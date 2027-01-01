@@ -177,6 +177,8 @@ private const val SETTLE_QUIET_MS = 350L
 private const val SETTLE_CAP_MS = 4_500L
 /** A title without a trailer shows its backdrop for this long while focused. */
 private const val NO_TRAILER_MS = 9_000L
+/** Wait before asking [NewLookEnricher] again for a title whose IMDb rating came back empty. */
+private const val DETAILS_IMDB_RETRY_MS = 45_000L
 
 /**
  * What the new look's Home needs from the rest of the app: the ViewModel and Hilt singletons in the app
@@ -460,13 +462,52 @@ internal fun NewLookHomeContent(
         currentOnSettled()
     }
 
-    // Details (logo, genres, runtime) fetched on focus, by item id.
+    // Details (logo, genres, runtime, IMDb rating) fetched on focus, by item id.
     val details = remember { mutableStateMapOf<String, NewLookDetails>() }
+    val inFlightDetails = remember { mutableMapOf<String, Pair<Boolean, Int>>() }
+    val detailsRetryAfter = remember { mutableMapOf<String, Long>() }
+    val detailsRequestSeq = remember { intArrayOf(0) }
     fun loadDetails(item: MetaPreview?, withTag: Boolean = false, topTen: Set<String> = emptySet()) {
         item ?: return
-        if (details[item.id]?.let { !withTag || it.tag != null } == true) return
-        source.cachedDetails(item.id)?.let { if (!withTag || it.tag != null) { details[item.id] = it; return } }
-        scope.launch { source.details(item, withTag, topTen)?.let { details[item.id] = it } }
+        val now = System.currentTimeMillis()
+        val local = details[item.id]
+        val fromCache = if (local == null || local.imdbRating == null || (withTag && local.tag == null)) {
+            source.cachedDetails(item.id)
+        } else {
+            null
+        }
+        val existing = mergeDetails(local, fromCache)
+        if (existing != null && existing != local) details[item.id] = existing
+
+        val needsTag = withTag && existing?.tag == null
+        val needsImdb = existing == null || (existing.imdbRating == null && now >= (detailsRetryAfter[item.id] ?: 0L))
+        if (existing != null && !needsTag && !needsImdb) return
+
+        val running = inFlightDetails[item.id]
+        if (running != null && (running.first || !needsTag)) return
+        val token = ++detailsRequestSeq[0]
+        inFlightDetails[item.id] = (withTag || running?.first == true) to token
+
+        scope.launch {
+            try {
+                val fetched = source.details(item, withTag, topTen)
+                if (fetched != null) {
+                    val merged = mergeDetails(details[item.id], fetched)
+                    if (merged != null && details[item.id] != merged) details[item.id] = merged
+                    if (merged?.imdbRating != null) {
+                        detailsRetryAfter.remove(item.id)
+                    } else {
+                        detailsRetryAfter[item.id] = System.currentTimeMillis() + DETAILS_IMDB_RETRY_MS
+                    }
+                } else {
+                    detailsRetryAfter[item.id] = System.currentTimeMillis() + DETAILS_IMDB_RETRY_MS
+                }
+            } finally {
+                if (inFlightDetails[item.id]?.second == token) {
+                    inFlightDetails.remove(item.id)
+                }
+            }
+        }
     }
 
     // ---- Featured titles (hero carousel) ----
@@ -510,6 +551,7 @@ internal fun NewLookHomeContent(
             featured.map { item ->
                 val d = details[item.id]
                 val isSeries = item.type == ContentType.SERIES || item.apiType.equals("series", true)
+                val (resolvedRating, resolvedRatingIsImdb) = resolveDisplayRating(preview = null, meta = item, details = d)
                 HeroSlide(
                     key = item.id,
                     title = item.name,
@@ -518,8 +560,8 @@ internal fun NewLookHomeContent(
                     typeLabel = if (isSeries) showLabel else movieLabel,
                     genre = item.genres.firstOrNull() ?: d?.genres?.firstOrNull(),
                     year = yearOf(item.releaseInfo) ?: yearOf(item.released) ?: yearOf(d?.year),
-                    rating = item.imdbRating?.let { String.format(java.util.Locale.US, "%.1f", it) },
-                    ratingIsImdb = item.id.startsWith("tt") || item.imdbId != null,
+                    rating = resolvedRating,
+                    ratingIsImdb = resolvedRatingIsImdb,
                     description = item.description ?: d?.overview,
                     tag = d?.tag,
                     tagSeason = d?.tagSeason
@@ -1791,27 +1833,63 @@ private fun RowMeta(row: NewLookRow, item: ModernCarouselItem, details: NewLookD
  * IMDb id). Only falls back to TMDB's score labeled as TMDB when no IMDb rating is available.
  */
 private fun resolveDisplayRating(
-    preview: HeroPreview,
+    preview: HeroPreview?,
     meta: MetaPreview?,
     details: NewLookDetails?
 ): Pair<String?, Boolean> {
     val liveImdb = details?.imdbRating
-        ?.takeIf { it > 0.0 }
+        ?.takeIf { !it.isNaN() && !it.isInfinite() && it > 0.0 && it <= 10.0 }
         ?.let { String.format(java.util.Locale.US, "%.1f", it) }
-    val metaHasRealImdb = meta?.id?.startsWith("tt") == true || meta?.imdbId?.startsWith("tt") == true
-    val previewRating = preview.imdbText
-        ?.takeIf { text -> text.toDoubleOrNull()?.let { it > 0.0 } == true }
+    val metaHasRealImdb = meta?.id.looksLikeImdbId() || meta?.imdbId.looksLikeImdbId()
+    val previewRating = preview?.imdbText
+        ?.trim()
+        ?.substringBefore('/')
+        ?.replace(',', '.')
+        ?.toDoubleOrNull()
+        ?.takeIf { !it.isNaN() && !it.isInfinite() && it > 0.0 && it <= 10.0 }
+        ?.let { String.format(java.util.Locale.US, "%.1f", it) }
     val metaImdb = meta?.imdbRating
-        ?.takeIf { it > 0f && metaHasRealImdb }
+        ?.takeIf { !it.isNaN() && !it.isInfinite() && it > 0f && it <= 10f && metaHasRealImdb }
         ?.let { String.format(java.util.Locale.US, "%.1f", it) }
     val imdbScore = liveImdb
         ?: previewRating?.takeIf { metaHasRealImdb }
         ?: metaImdb
     if (imdbScore != null) return imdbScore to true
     val tmdbScore = previewRating
-        ?: details?.rating?.takeIf { it > 0.0 }?.let { String.format(java.util.Locale.US, "%.1f", it) }
-        ?: meta?.imdbRating?.takeIf { it > 0f }?.let { String.format(java.util.Locale.US, "%.1f", it) }
+        ?: details?.rating
+            ?.takeIf { !it.isNaN() && !it.isInfinite() && it > 0.0 && it <= 10.0 }
+            ?.let { String.format(java.util.Locale.US, "%.1f", it) }
+        ?: meta?.imdbRating
+            ?.takeIf { !it.isNaN() && !it.isInfinite() && it > 0f && it <= 10f }
+            ?.let { String.format(java.util.Locale.US, "%.1f", it) }
     return tmdbScore to false
+}
+
+private fun mergeDetails(prev: NewLookDetails?, next: NewLookDetails?): NewLookDetails? = when {
+    prev == null -> next
+    next == null -> prev
+    else -> NewLookDetails(
+        logo = next.logo ?: prev.logo,
+        backdrop = next.backdrop ?: prev.backdrop,
+        genres = next.genres.ifEmpty { prev.genres },
+        runtimeMinutes = next.runtimeMinutes ?: prev.runtimeMinutes,
+        rating = next.rating ?: prev.rating,
+        year = next.year ?: prev.year,
+        overview = next.overview ?: prev.overview,
+        tag = next.tag ?: prev.tag,
+        tagSeason = next.tagSeason ?: prev.tagSeason,
+        imdbRating = next.imdbRating ?: prev.imdbRating,
+        imdbId = next.imdbId ?: prev.imdbId
+    )
+}
+
+private fun String?.looksLikeImdbId(): Boolean {
+    if (this.isNullOrBlank()) return false
+    val cleaned = trim()
+        .let { if (it.startsWith("imdb:", ignoreCase = true)) it.substring(5) else it }
+        .substringBefore(':')
+        .trim()
+    return cleaned.startsWith("tt", ignoreCase = true) && cleaned.length > 2 && cleaned.drop(2).all { it.isDigit() }
 }
 
 private val YearPattern = Regex("""\b(19|20)\d{2}\b""")
