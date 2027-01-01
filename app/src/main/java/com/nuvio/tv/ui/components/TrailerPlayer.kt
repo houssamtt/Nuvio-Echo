@@ -50,6 +50,14 @@ import kotlinx.coroutines.delay
 
 private const val TAG = "TrailerPlayer"
 
+/**
+ * Caps automatic fill + burned-in letterbox zoom so 4:3 shows and 2.39:1 trailers aren't aggressively cropped:
+ * - 1.20f fills 16:9, 1.85:1, 2.00:1, and 1.43:1–1.50:1 edge-to-edge and leaves thin pure-black bars on 4:3 / 2.39:1.
+ * - Raise to 1.28f if you want 4:3 shows completely edge-to-edge (~10.6% trimmed top and bottom).
+ * - Lower to 1.0f for zero zoom (original frame over solid black).
+ */
+private const val MAX_AUTO_FILL_ZOOM = 1.20f
+
 /** How a trailer's URLs are loaded. */
 internal enum class TrailerSourcePlan {
     /** One URL with everything in it (HLS or a progressive file): loaded as it is. */
@@ -161,6 +169,12 @@ fun TrailerPlayer(
         animationSpec = tween(durationMillis = 400),
         label = "trailerLetterboxZoom"
     )
+    val totalScale = when {
+        surfaceView || !cropToFill -> 1f
+        autoCropLetterbox -> (fillScale * letterboxZoomState.value).coerceIn(1f, MAX_AUTO_FILL_ZOOM)
+        else -> (fillScale * zoomScale).coerceAtLeast(1f)
+    }
+    val currentTotalScale by rememberUpdatedState(totalScale)
 
     // Resolve pool: explicit parameter > CompositionLocal
     val resolvedPool = trailerPlayerPool ?: LocalTrailerPlayerPool.current
@@ -210,7 +224,7 @@ fun TrailerPlayer(
         }
     }
 
-    LaunchedEffect(autoCropLetterbox, hasRenderedFirstFrame, trailerPlayer) {
+    LaunchedEffect(autoCropLetterbox, hasRenderedFirstFrame, trailerPlayer, trailerUrl) {
         letterboxZoom = 1f
         if (!autoCropLetterbox || !hasRenderedFirstFrame || surfaceView) return@LaunchedEffect
         val player = trailerPlayer ?: return@LaunchedEffect
@@ -323,9 +337,9 @@ fun TrailerPlayer(
 
     if (trailerPlayer != null) {
         val videoView: @Composable () -> Unit = {
-            // Keep exo_content_frame strictly fitted inside PlayerView so neither TextureView nor SurfaceView
+            // Keep exo_content_frame fitted inside PlayerView so neither TextureView nor SurfaceView
             // overflows past card bounds (which causes horizontal shifting on narrower Highlight cards).
-            // On TextureView, uniform center-crop filling is applied via Compose's centered graphicsLayer.
+            // Solid black fills any pillarbox/letterbox margins so the card thumbnail never peeks through.
             val targetResizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
             AndroidView(
                 factory = { ctx ->
@@ -334,6 +348,8 @@ fun TrailerPlayer(
                         player = trailerPlayer
                         isFocusable = focusable
                         isFocusableInTouchMode = focusable
+                        setBackgroundColor(android.graphics.Color.BLACK)
+                        setShutterBackgroundColor(android.graphics.Color.BLACK)
                         setOnKeyListener { _, keyCode, event ->
                             currentOnRemoteKey(keyCode, event.action, event.repeatCount)
                         }
@@ -350,10 +366,22 @@ fun TrailerPlayer(
                         view.player = trailerPlayer
                     }
                     view.resizeMode = targetResizeMode
+                    val contentFrame = view.videoSurfaceView?.parent as? AspectRatioFrameLayout
+                    // Apply uniform center zoom natively on AspectRatioFrameLayout rather than Compose
+                    // graphicsLayer so it scales reliably on TextureView across Android TV GPUs.
+                    val scale = totalScale
+                    if (contentFrame != null) {
+                        if (contentFrame.width > 0 && contentFrame.height > 0) {
+                            contentFrame.pivotX = contentFrame.width / 2f
+                            contentFrame.pivotY = contentFrame.height / 2f
+                        }
+                        contentFrame.scaleX = scale
+                        contentFrame.scaleY = scale
+                    }
                     val layoutKey = Pair(videoAspectRatio, containerSize)
                     if (videoAspectRatio > 0f && view.tag != layoutKey) {
                         view.tag = layoutKey
-                        (view.videoSurfaceView?.parent as? AspectRatioFrameLayout)?.setAspectRatio(videoAspectRatio)
+                        contentFrame?.setAspectRatio(videoAspectRatio)
                         // Force an immediate re-measure/layout so Compose's AndroidView doesn't swallow
                         // AspectRatioFrameLayout's requestLayout() after the video dimensions arrive.
                         view.post {
@@ -363,6 +391,13 @@ fun TrailerPlayer(
                                     View.MeasureSpec.makeMeasureSpec(view.height, View.MeasureSpec.EXACTLY)
                                 )
                                 view.layout(view.left, view.top, view.right, view.bottom)
+                                val postFrame = view.videoSurfaceView?.parent as? AspectRatioFrameLayout
+                                if (postFrame != null && postFrame.width > 0 && postFrame.height > 0) {
+                                    postFrame.pivotX = postFrame.width / 2f
+                                    postFrame.pivotY = postFrame.height / 2f
+                                    postFrame.scaleX = currentTotalScale
+                                    postFrame.scaleY = currentTotalScale
+                                }
                             }
                         }
                     } else if (videoAspectRatio == 0f) {
@@ -371,6 +406,10 @@ fun TrailerPlayer(
                 },
                 onRelease = { view ->
                     playerViewRef.value = null
+                    (view.videoSurfaceView?.parent as? AspectRatioFrameLayout)?.apply {
+                        scaleX = 1f
+                        scaleY = 1f
+                    }
                     view.tag = null
                     view.player = null
                     view.keepScreenOn = false
@@ -380,9 +419,6 @@ fun TrailerPlayer(
                     .clipToBounds()
                     .graphicsLayer {
                         if (!surfaceView) alpha = playerAlphaState.value
-                        val totalScale = if (surfaceView) 1f else fillScale * zoomScale * letterboxZoomState.value
-                        scaleX = totalScale
-                        scaleY = totalScale
                     }
             )
         }
