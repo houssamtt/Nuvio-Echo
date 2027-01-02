@@ -354,20 +354,21 @@ open class MainActivity : ComponentActivity() {
             val activeProfile = remember(activeProfileId, profiles) {
                 profiles.firstOrNull { it.id == activeProfileId }
             }
-            var profilePinStates by remember { mutableStateOf>(emptyMap<Any?, Boolean?>()) }
+            val emptyPinStates: Map<Int, Boolean?> = remember { emptyMap() }
+            var profilePinStates by remember { mutableStateOf(emptyPinStates) }
 
             LaunchedEffect(authState, profiles) {
                 if (authState is AuthState.FullAccount) {
                     profileSyncService.pullProfileLockStates()
                         .onSuccess { profilePinStates = it }
-                        .onFailure { profilePinStates = emptyMap<Any?, Boolean?>() }
+                        .onFailure { profilePinStates = emptyMap() }
                 } else {
-                    profilePinStates = emptyMap<Any?, Boolean?>()
+                    profilePinStates = emptyMap()
                 }
             }
 
             val activeProfileHasPin = remember(activeProfileId, profilePinStates) {
-                profilePinStates.entries.any { it.key == activeProfileId && it.value == true }
+                profilePinStates[activeProfileId] == true
             }
 
             var profileSwitchedManually by remember { mutableStateOf(false) }
