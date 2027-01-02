@@ -55,6 +55,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -63,13 +64,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
 import coil3.SingletonImageLoader
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
-import coil3.request.crossfade
 import com.nuvio.tv.R
 import com.nuvio.tv.core.home.BuiltInRowsRepository
 import com.nuvio.tv.core.home.NewLookDetails
@@ -220,7 +219,7 @@ class IdleScreensaverController {
      * Returns true when the event should be consumed by the screensaver.
      */
     fun shouldConsumeKeyEvent(event: KeyEvent): Boolean {
-        // Leave volume/mute/power keys untouched so adjusting audio or sleeping doesn't get swallowed.
+        // Leave volume/mute/power keys untouched so adjusting audio or sleeping doesn't misbehave.
         when (event.keyCode) {
             KeyEvent.KEYCODE_VOLUME_UP,
             KeyEvent.KEYCODE_VOLUME_DOWN,
@@ -237,14 +236,7 @@ class IdleScreensaverController {
                     dismiss(resetTimer = true)
                     true
                 } else if (event.keyCode in swallowKeyCodes) {
-                    if (event.repeatCount > 0) {
-                        true
-                    } else {
-                        // A fresh press arrived without a prior ACTION_UP; release the stale entry.
-                        swallowKeyCodes.remove(event.keyCode)
-                        markInteraction()
-                        false
-                    }
+                    true
                 } else {
                     markInteraction()
                     false
@@ -460,7 +452,6 @@ private fun IdleScreensaverOverlay(
                                 .data(url)
                                 .memoryCacheKey(url)
                                 .size(widthPx, heightPx)
-                                .crossfade(false)
                                 .build()
                         )
                     }
@@ -469,7 +460,6 @@ private fun IdleScreensaverOverlay(
                             ImageRequest.Builder(context)
                                 .data(url)
                                 .memoryCacheKey(url)
-                                .crossfade(false)
                                 .build()
                         )
                     }
@@ -492,8 +482,6 @@ private fun IdleScreensaverOverlay(
                     details = details,
                     slideIndex = idx,
                     intervalMs = intervalMs,
-                    widthPx = widthPx,
-                    heightPx = heightPx,
                     showDetails = config.showDetails,
                     movieLabel = movieLabel,
                     showLabel = showLabel
@@ -560,8 +548,6 @@ private fun ScreensaverSlide(
     details: NewLookDetails?,
     slideIndex: Int,
     intervalMs: Long,
-    widthPx: Int,
-    heightPx: Int,
     showDetails: Boolean,
     movieLabel: String,
     showLabel: String
@@ -588,12 +574,10 @@ private fun ScreensaverSlide(
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         if (!backdropUrl.isNullOrBlank()) {
             AsyncImage(
-                model = remember(backdropUrl, widthPx, heightPx) {
+                model = remember(backdropUrl) {
                     ImageRequest.Builder(context)
                         .data(backdropUrl)
                         .memoryCacheKey(backdropUrl)
-                        .size(widthPx, heightPx)
-                        .crossfade(false)
                         .build()
                 },
                 contentDescription = item.name,
@@ -644,7 +628,9 @@ private fun ScreensaverSlide(
         )
 
         if (showDetails) {
-            val isSeries = item.type == ContentType.SERIES || item.apiType.equals("series", true)
+            val isSeries = item.type == ContentType.SERIES ||
+                item.type == ContentType.TV ||
+                item.apiType.equals("series", true)
             val typeLabel = if (isSeries) showLabel else movieLabel
             val genre = item.genres.firstOrNull() ?: details?.genres?.firstOrNull()
             val year = extractYear(item.releaseInfo) ?: extractYear(item.released) ?: extractYear(details?.year)
@@ -665,7 +651,6 @@ private fun ScreensaverSlide(
                             ImageRequest.Builder(context)
                                 .data(logoUrl)
                                 .memoryCacheKey(logoUrl)
-                                .crossfade(false)
                                 .build()
                         },
                         contentDescription = item.name,
