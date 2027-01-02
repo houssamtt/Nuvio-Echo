@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -48,6 +49,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -254,6 +256,20 @@ fun IdleScreensaverHost(
 
     LaunchedEffect(showOverlay) {
         controller.setHasVisibleSlide(showOverlay)
+    }
+
+    // Prevent Google TV Ambient Mode from launching on top of Nuvio's active screensaver.
+    val hostView = LocalView.current
+    DisposableEffect(showOverlay, hostView) {
+        if (showOverlay) {
+            val previousKeepScreenOn = hostView.keepScreenOn
+            hostView.keepScreenOn = true
+            onDispose {
+                hostView.keepScreenOn = previousKeepScreenOn
+            }
+        } else {
+            onDispose {}
+        }
     }
 
     // Idle timer: pre-warm and verify family-friendly slides just before activation.
