@@ -1,14 +1,10 @@
-@file:OptIn(ExperimentalTvMaterial3Api::class)
-
 package com.nuvio.tv.ui.newlook.screensaver
 
-import android.os.SystemClock
 import android.text.format.DateFormat
 import android.view.KeyEvent
-import android.view.View
-import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
@@ -16,602 +12,371 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalLifecycleOwner
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.tv.material3.ExperimentalTvMaterial3Api
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
 import coil3.SingletonImageLoader
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import com.nuvio.tv.R
-import com.nuvio.tv.core.home.BuiltInRowsRepository
-import com.nuvio.tv.core.home.NewLookDetails
-import com.nuvio.tv.core.home.NewLookEnricher
-import com.nuvio.tv.domain.model.ContentType
-import com.nuvio.tv.domain.model.MetaPreview
-import dagger.hilt.EntryPoint
-import dagger.hilt.InstallIn
-import dagger.hilt.android.EntryPointAccessors
-import dagger.hilt.components.SingletonComponent
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
-import java.text.SimpleDateFormat
-import java.util.Date
+import com.nuvio.tv.core.home.FeaturedTag
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 
-@EntryPoint
-@InstallIn(SingletonComponent::class)
-interface IdleScreensaverEntryPoint {
-    fun builtInRows(): BuiltInRowsRepository
-    fun enricher(): NewLookEnricher
+private const val DEFAULT_IDLE_TIMEOUT_MS = 3L * 60L * 1000L
+private const val PREWARM_LEAD_MS = 25_000L
+private const val SLIDE_ROTATION_MS = 20_000L
+private const val DOTS_COUNT = 5
+
+enum class ScreensaverKeyCommand {
+    FOCUS_LEFT,
+    FOCUS_RIGHT,
+    PREV_SLIDE,
+    NEXT_SLIDE,
+    ACTIVATE_FOCUSED
 }
 
-/**
- * Configuration for the in-app Netflix-style screensaver.
- */
-data class ScreensaverConfig(
-    val enabled: Boolean = true,
-    /** Idle duration before the screensaver opens automatically. */
-    val idleTimeoutMinutes: Int = 3,
-    /** Seconds each show/movie backdrop stays on screen (15, 20, or 30). */
-    val slideIntervalSeconds: Int = 20,
-    val showClock: Boolean = true,
-    val showDetails: Boolean = true,
-    /**
-     * Safety cap (minutes) for keeping the TV screen awake while the screensaver runs.
-     * After this elapses, the screen-on hold is released so the TV's own sleep timer can take over.
-     * Set to 0 to keep awake indefinitely.
-     */
-    val maxActiveMinutes: Int = 120
+class IdleScreensaverController(
+    internal val idleTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS
 ) {
-    companion object {
-        val INTERVAL_PRESETS = listOf(15, 20, 30)
-    }
-}
+    private val _isActive = MutableStateFlow(false)
+    val isActive: StateFlow<Boolean> = _isActive.asStateFlow()
 
-/**
- * Tracks whether any video player is actively playing (not paused).
- * Using integer tokens avoids memory leaks and race conditions when switching streams.
- */
-object IdleScreensaverPlayback {
-    private val nextToken = AtomicInteger(1)
-    private val _activeTokens = MutableStateFlow<Set<Int>>(emptySet())
-    val activeTokens: StateFlow<Set<Int>> = _activeTokens.asStateFlow()
+    private val _isSuppressed = MutableStateFlow(false)
+    val isSuppressed: StateFlow<Boolean> = _isSuppressed.asStateFlow()
 
-    fun acquireToken(): Int = nextToken.getAndIncrement()
+    private val _isPlaybackActive = MutableStateFlow(false)
+    val isPlaybackActive: StateFlow<Boolean> = _isPlaybackActive.asStateFlow()
 
-    fun setPlaying(token: Int, playing: Boolean) {
-        _activeTokens.update { current ->
-            if (playing) current + token else current - token
-        }
-    }
-}
+    private val _isInBackground = MutableStateFlow(false)
+    val isInBackground: StateFlow<Boolean> = _isInBackground.asStateFlow()
 
-/**
- * One-line helper for the video player screen:
- *   ReportScreensaverPlayback(isPlaying = ...)
- * Keeps the screensaver off while video plays, and lets the 3-minute idle timer start when paused.
- */
-@Composable
-fun ReportScreensaverPlayback(isPlaying: Boolean) {
-    val token = remember { IdleScreensaverPlayback.acquireToken() }
-    LaunchedEffect(token, isPlaying) {
-        IdleScreensaverPlayback.setPlaying(token, isPlaying)
-    }
-    DisposableEffect(token) {
-        onDispose { IdleScreensaverPlayback.setPlaying(token, false) }
-    }
-}
+    private val _interactionEpoch = MutableStateFlow(0L)
+    val interactionEpoch: StateFlow<Long> = _interactionEpoch.asStateFlow()
 
-/**
- * Activity-scoped idle tracker. Feed it from MainActivity.dispatchKeyEvent and onUserInteraction.
- * All calls run on the main thread.
- */
-@Stable
-class IdleScreensaverController {
-    var isActive by mutableStateOf(false)
-        private set
-    private var manualSuppressed by mutableStateOf(false)
-    private var playbackSuppressed by mutableStateOf(false)
-    val isSuppressed: Boolean
-        get() = manualSuppressed || playbackSuppressed
-    var lastInteractionMs by mutableLongStateOf(SystemClock.elapsedRealtime())
-        private set
+    private val _keyCommands = MutableSharedFlow<ScreensaverKeyCommand>(extraBufferCapacity = 16)
+    val keyCommands: SharedFlow<ScreensaverKeyCommand> = _keyCommands.asSharedFlow()
 
-    /**
-     * Tracks key codes that dismissed the screensaver on ACTION_DOWN so their repeats and matching
-     * ACTION_UP are also consumed instead of clicking or resuming whatever is underneath.
-     */
-    private val swallowKeyCodes = mutableSetOf<Int>()
+    @Volatile
+    private var hasVisibleSlide = false
 
-    fun markInteraction() {
-        lastInteractionMs = SystemClock.elapsedRealtime()
-    }
+    @Volatile
+    private var backDownSeenWhileVisible = false
+
+    @Volatile
+    private var centerDownSeenWhileVisible = false
+
+    var onOpenDetails: ((itemId: String, itemType: String) -> Unit)? = null
 
     fun setSuppressed(suppressed: Boolean) {
-        val wasSuppressed = isSuppressed
-        manualSuppressed = suppressed
-        handleSuppressedChange(wasSuppressed, isSuppressed)
-    }
-
-    internal fun setPlaybackPlaying(playing: Boolean) {
-        val wasSuppressed = isSuppressed
-        playbackSuppressed = playing
-        handleSuppressedChange(wasSuppressed, isSuppressed)
-    }
-
-    private fun handleSuppressedChange(wasSuppressed: Boolean, nowSuppressed: Boolean) {
-        if (wasSuppressed == nowSuppressed) return
-        if (nowSuppressed) {
-            dismiss(resetTimer = true)
-        } else {
-            markInteraction()
+        _isSuppressed.value = suppressed
+        if (suppressed) {
+            dismiss()
         }
     }
 
-    fun activate() {
-        if (!isSuppressed) isActive = true
+    fun setPlaybackActive(active: Boolean) {
+        _isPlaybackActive.value = active
+        if (active) {
+            dismiss()
+        }
     }
 
-    fun dismiss(resetTimer: Boolean = true) {
-        isActive = false
-        if (resetTimer) markInteraction()
+    fun markInteraction() {
+        _isInBackground.value = false
+        _interactionEpoch.value += 1L
+        // Intentionally does NOT dismiss when active: D-pad keys inside the screensaver trigger onUserInteraction().
     }
 
     fun onBackground() {
-        isActive = false
-        swallowKeyCodes.clear()
-        markInteraction()
+        _isInBackground.value = true
+        dismiss()
     }
 
-    /**
-     * Call at the top of MainActivity.dispatchKeyEvent(event).
-     * Returns true when the event should be consumed by the screensaver.
-     */
+    fun activate() {
+        if (_isSuppressed.value || _isPlaybackActive.value || _isInBackground.value) return
+        backDownSeenWhileVisible = false
+        centerDownSeenWhileVisible = false
+        _isActive.value = true
+    }
+
+    fun dismiss() {
+        _isActive.value = false
+        hasVisibleSlide = false
+        backDownSeenWhileVisible = false
+        centerDownSeenWhileVisible = false
+        _interactionEpoch.value += 1L
+    }
+
+    internal fun setHasVisibleSlide(visible: Boolean) {
+        hasVisibleSlide = visible
+    }
+
+    internal fun requestOpenDetails(itemId: String, itemType: String) {
+        dismiss()
+        onOpenDetails?.invoke(itemId, itemType)
+    }
+
     fun shouldConsumeKeyEvent(event: KeyEvent): Boolean {
-        // Leave volume/mute/power keys untouched so adjusting audio or sleeping doesn't misbehave.
+        if (!_isActive.value || !hasVisibleSlide) return false
+
         when (event.keyCode) {
             KeyEvent.KEYCODE_VOLUME_UP,
             KeyEvent.KEYCODE_VOLUME_DOWN,
             KeyEvent.KEYCODE_VOLUME_MUTE,
+            KeyEvent.KEYCODE_HOME,
             KeyEvent.KEYCODE_POWER,
             KeyEvent.KEYCODE_SLEEP,
             KeyEvent.KEYCODE_WAKEUP -> return false
-        }
 
-        return when (event.action) {
-            KeyEvent.ACTION_DOWN -> {
-                if (isActive) {
-                    swallowKeyCodes.add(event.keyCode)
-                    dismiss(resetTimer = true)
-                    true
-                } else if (event.keyCode in swallowKeyCodes) {
-                    true
-                } else {
-                    markInteraction()
-                    false
+            KeyEvent.KEYCODE_BACK -> {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    backDownSeenWhileVisible = true
+                } else if (event.action == KeyEvent.ACTION_UP && backDownSeenWhileVisible) {
+                    backDownSeenWhileVisible = false
+                    dismiss()
                 }
+                return true
             }
-            KeyEvent.ACTION_UP -> {
-                if (swallowKeyCodes.remove(event.keyCode)) {
-                    true
-                } else {
-                    isActive
+
+            KeyEvent.KEYCODE_DPAD_LEFT -> {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    _keyCommands.tryEmit(ScreensaverKeyCommand.FOCUS_LEFT)
                 }
+                return true
             }
-            KeyEvent.ACTION_MULTIPLE -> {
-                if (isActive) {
-                    dismiss(resetTimer = true)
-                    true
-                } else {
-                    event.keyCode in swallowKeyCodes
+
+            KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    _keyCommands.tryEmit(ScreensaverKeyCommand.FOCUS_RIGHT)
                 }
+                return true
             }
-            else -> false
+
+            KeyEvent.KEYCODE_DPAD_UP,
+            KeyEvent.KEYCODE_CHANNEL_UP,
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    _keyCommands.tryEmit(ScreensaverKeyCommand.PREV_SLIDE)
+                }
+                return true
+            }
+
+            KeyEvent.KEYCODE_DPAD_DOWN,
+            KeyEvent.KEYCODE_CHANNEL_DOWN,
+            KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    _keyCommands.tryEmit(ScreensaverKeyCommand.NEXT_SLIDE)
+                }
+                return true
+            }
+
+            KeyEvent.KEYCODE_DPAD_CENTER,
+            KeyEvent.KEYCODE_ENTER,
+            KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    centerDownSeenWhileVisible = true
+                } else if (event.action == KeyEvent.ACTION_UP && centerDownSeenWhileVisible) {
+                    centerDownSeenWhileVisible = false
+                    _keyCommands.tryEmit(ScreensaverKeyCommand.ACTIVATE_FOCUSED)
+                }
+                return true
+            }
+
+            else -> return true
         }
     }
 }
 
-/**
- * Wrap your root app UI with this composable. When the app is idle for [ScreensaverConfig.idleTimeoutMinutes]
- * (including while a video is paused), it fades in a full-screen rotating artwork showcase.
- */
 @Composable
 fun IdleScreensaverHost(
     controller: IdleScreensaverController,
-    config: ScreensaverConfig = ScreensaverConfig(),
-    /** Optional additional titles (e.g., hero or catalog items) to mix into the rotation pool. */
-    extraItems: List<MetaPreview> = emptyList(),
     content: @Composable () -> Unit
 ) {
+    val viewModel: IdleScreensaverViewModel = hiltViewModel()
+    val uiState by viewModel.uiState.collectAsState()
+    val isActive by controller.isActive.collectAsState()
+    val isSuppressed by controller.isSuppressed.collectAsState()
+    val isPlaybackActive by controller.isPlaybackActive.collectAsState()
+    val isInBackground by controller.isInBackground.collectAsState()
+    val interactionEpoch by controller.interactionEpoch.collectAsState()
+
+    val currentSlide = uiState.currentSlide
+    val showOverlay = isActive && currentSlide != null
+
+    LaunchedEffect(showOverlay) {
+        controller.setHasVisibleSlide(showOverlay)
+    }
+
+    // Idle timer: pre-warm and verify family-friendly slides just before activation.
+    LaunchedEffect(interactionEpoch, isSuppressed, isPlaybackActive, isInBackground, isActive) {
+        if (isActive || isSuppressed || isPlaybackActive || isInBackground) return@LaunchedEffect
+        val prewarmDelay = (controller.idleTimeoutMs - PREWARM_LEAD_MS).coerceAtLeast(0L)
+        delay(prewarmDelay)
+        viewModel.prewarm()
+        delay(controller.idleTimeoutMs - prewarmDelay)
+        controller.activate()
+    }
+
+    LaunchedEffect(isActive) {
+        if (isActive) {
+            viewModel.onActivated()
+        }
+    }
+
+    LaunchedEffect(controller, viewModel) {
+        controller.keyCommands.collect { command ->
+            val current = viewModel.uiState.value
+            when (command) {
+                ScreensaverKeyCommand.FOCUS_LEFT -> viewModel.focusLeft()
+                ScreensaverKeyCommand.FOCUS_RIGHT -> viewModel.focusRight()
+                ScreensaverKeyCommand.PREV_SLIDE -> viewModel.prevSlide()
+                ScreensaverKeyCommand.NEXT_SLIDE -> viewModel.nextSlide(fromAutoTimer = false)
+                ScreensaverKeyCommand.ACTIVATE_FOCUSED -> {
+                    val slide = current.currentSlide ?: return@collect
+                    when (current.focusedButton) {
+                        ScreensaverButton.VIEW_DETAILS ->
+                            controller.requestOpenDetails(slide.item.id, slide.item.apiType)
+                        ScreensaverButton.WATCHLIST ->
+                            viewModel.toggleWatchlist()
+                    }
+                }
+            }
+        }
+    }
+
+    // 20s auto-rotation, reset whenever the user navigates or clicks a button.
+    LaunchedEffect(showOverlay, currentSlide?.key, uiState.interactionNonce) {
+        if (!showOverlay) return@LaunchedEffect
+        delay(SLIDE_ROTATION_MS)
+        viewModel.nextSlide(fromAutoTimer = true)
+    }
+
+    // Preload upcoming slide artwork so transitions never flash black.
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var isResumed by remember {
-        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
-    }
-
-    val activePlayers by IdleScreensaverPlayback.activeTokens.collectAsState()
-    LaunchedEffect(activePlayers) {
-        controller.setPlaybackPlaying(activePlayers.isNotEmpty())
-    }
-
-    DisposableEffect(lifecycleOwner, controller) {
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_RESUME -> {
-                    isResumed = true
-                    controller.markInteraction()
-                }
-                Lifecycle.Event.ON_PAUSE -> {
-                    isResumed = false
-                    controller.onBackground()
-                }
-                else -> Unit
-            }
+    val nextSlide = uiState.nextSlide
+    LaunchedEffect(showOverlay, nextSlide?.key) {
+        if (!showOverlay || nextSlide == null) return@LaunchedEffect
+        val loader = SingletonImageLoader.get(context)
+        loader.enqueue(ImageRequest.Builder(context).data(nextSlide.backdropUrl).build())
+        nextSlide.logoUrl?.let { logo ->
+            loader.enqueue(ImageRequest.Builder(context).data(logo).build())
         }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    LaunchedEffect(controller.isSuppressed, config.enabled) {
-        if (controller.isSuppressed || !config.enabled) {
-            controller.dismiss(resetTimer = true)
-        }
-    }
-
-    // Idle countdown loop.
-    LaunchedEffect(
-        config.enabled,
-        config.idleTimeoutMinutes,
-        isResumed,
-        controller.isSuppressed,
-        controller.isActive
-    ) {
-        if (!config.enabled || !isResumed || controller.isSuppressed || controller.isActive) return@LaunchedEffect
-        val timeoutMs = config.idleTimeoutMinutes.coerceAtLeast(1) * 60_000L
-        while (true) {
-            val elapsed = SystemClock.elapsedRealtime() - controller.lastInteractionMs
-            val remaining = timeoutMs - elapsed
-            if (remaining <= 0L) {
-                controller.activate()
-                break
-            }
-            delay(remaining.coerceAtMost(5_000L))
-        }
-    }
-
-    val entryPoint = remember(context) {
-        EntryPointAccessors.fromApplication(context.applicationContext, IdleScreensaverEntryPoint::class.java)
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
         content()
 
         AnimatedVisibility(
-            visible = controller.isActive,
-            enter = fadeIn(tween(durationMillis = 900)),
-            exit = fadeOut(tween(durationMillis = 450))
+            visible = showOverlay,
+            enter = fadeIn(tween(durationMillis = 700)),
+            exit = fadeOut(tween(durationMillis = 350))
         ) {
-            IdleScreensaverOverlay(
-                builtInsRepo = remember(entryPoint) { entryPoint.builtInRows() },
-                enricher = remember(entryPoint) { entryPoint.enricher() },
-                config = config,
-                extraItems = extraItems,
-                onDismiss = { controller.dismiss(resetTimer = true) }
-            )
+            currentSlide?.let { slide ->
+                ScreensaverOverlay(
+                    slide = slide,
+                    slideIndex = uiState.currentIndex,
+                    totalSlides = uiState.slides.size,
+                    focusedButton = uiState.focusedButton,
+                    inWatchlist = uiState.inWatchlist,
+                    watchlistPending = uiState.watchlistPending,
+                    watchlistNotice = uiState.watchlistNotice
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun IdleScreensaverOverlay(
-    builtInsRepo: BuiltInRowsRepository,
-    enricher: NewLookEnricher,
-    config: ScreensaverConfig,
-    extraItems: List<MetaPreview>,
-    onDismiss: () -> Unit
+private fun ScreensaverOverlay(
+    slide: ScreensaverSlide,
+    slideIndex: Int,
+    totalSlides: Int,
+    focusedButton: ScreensaverButton,
+    inWatchlist: Boolean,
+    watchlistPending: Boolean,
+    watchlistNotice: String?
 ) {
-    BackHandler(enabled = true) { onDismiss() }
-
-    val context = LocalContext.current
-    val density = LocalDensity.current
-    val builtIns by builtInsRepo.rows.collectAsState()
-    val detailsMap = remember { mutableStateMapOf<String, NewLookDetails>() }
-
-    // Keep the screen awake independently of the player's window flags, up to maxActiveMinutes.
-    var keepAwake by remember { mutableStateOf(true) }
-    LaunchedEffect(config.maxActiveMinutes) {
-        keepAwake = true
-        if (config.maxActiveMinutes > 0) {
-            delay(config.maxActiveMinutes * 60_000L)
-            keepAwake = false
-        }
-    }
-
-    // Build a shuffled pool once when the screensaver opens; refresh built-ins if empty.
-    var playlist by remember { mutableStateOf<List<MetaPreview>>(emptyList()) }
-    LaunchedEffect(builtIns, extraItems) {
-        val candidatePool = (builtIns.trendingWeek + builtIns.topMoviesToday + builtIns.topShowsToday + extraItems)
-            .filter { !it.backdropUrl.isNullOrBlank() }
-            .distinctBy { it.id }
-        if (playlist.isEmpty() && candidatePool.isNotEmpty()) {
-            playlist = candidatePool.shuffled()
-        } else if (candidatePool.isEmpty()) {
-            builtInsRepo.refresh()
-        }
-    }
-
-    var slideIndex by remember { mutableIntStateOf(0) }
-    val intervalMs = remember(config.slideIntervalSeconds) {
-        config.slideIntervalSeconds.coerceAtLeast(5) * 1_000L
-    }
-
-    LaunchedEffect(playlist.size, slideIndex, intervalMs) {
-        if (playlist.size <= 1) return@LaunchedEffect
-        delay(intervalMs)
-        slideIndex = (slideIndex + 1) % playlist.size
-    }
-
-    val currentItem = if (playlist.isNotEmpty()) playlist[slideIndex % playlist.size] else null
-    val nextItem = if (playlist.size > 1) playlist[(slideIndex + 1) % playlist.size] else null
-
-    val movieLabel = stringResource(R.string.home_type_movie)
-    val showLabel = stringResource(R.string.home_type_show)
-    val clock = if (config.showClock) rememberClockDisplay() else null
-
-    BoxWithConstraints(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onDismiss
-            )
     ) {
-        val widthPx = with(density) { maxWidth.roundToPx() }.coerceAtLeast(1)
-        val heightPx = with(density) { maxHeight.roundToPx() }.coerceAtLeast(1)
-
-        if (keepAwake) {
-            AndroidView(
-                factory = { View(it).apply { keepScreenOn = true } },
-                modifier = Modifier.size(1.dp).graphicsLayer { alpha = 0f }
+        // Crossfading full-bleed Ken Burns backdrop
+        AnimatedContent(
+            targetState = slide,
+            transitionSpec = {
+                fadeIn(tween(1_100)) togetherWith fadeOut(tween(1_100))
+            },
+            contentKey = { it.key },
+            label = "screensaverBackdrop"
+        ) { activeSlide ->
+            KenBurnsBackdrop(
+                imageUrl = activeSlide.backdropUrl,
+                motionSeed = slideIndex,
+                modifier = Modifier.fillMaxSize()
             )
         }
 
-        // Fetch metadata/logo for the current slide and preload the next slide's artwork + logo
-        // so transitions never flash black.
-        LaunchedEffect(currentItem?.id, nextItem?.id, widthPx, heightPx) {
-            val imageLoader = SingletonImageLoader.get(context)
-            listOfNotNull(currentItem, nextItem).forEach { item ->
-                val cached = enricher.cached(item.id)
-                if (cached != null) detailsMap[item.id] = cached
-                val fetched = if (cached == null || cached.logo == null || cached.imdbRating == null) {
-                    enricher.details(item, withTag = false, topTenIds = emptySet())
-                } else {
-                    cached
-                }
-                if (fetched != null) detailsMap[item.id] = fetched
-
-                if (item.id == nextItem?.id) {
-                    val nextBackdrop = item.backdropUrl ?: fetched?.backdrop
-                    val nextLogo = item.logo ?: fetched?.logo
-                    nextBackdrop?.takeIf { it.isNotBlank() }?.let { url ->
-                        imageLoader.enqueue(
-                            ImageRequest.Builder(context)
-                                .data(url)
-                                .memoryCacheKey(url)
-                                .size(widthPx, heightPx)
-                                .build()
-                        )
-                    }
-                    nextLogo?.takeIf { it.isNotBlank() }?.let { url ->
-                        imageLoader.enqueue(
-                            ImageRequest.Builder(context)
-                                .data(url)
-                                .memoryCacheKey(url)
-                                .build()
-                        )
-                    }
-                }
-            }
-        }
-
-        if (currentItem != null) {
-            AnimatedContent(
-                targetState = slideIndex,
-                transitionSpec = {
-                    fadeIn(tween(durationMillis = 1400)) togetherWith fadeOut(tween(durationMillis = 1400))
-                },
-                label = "screensaverSlide"
-            ) { idx ->
-                val item = playlist[idx % playlist.size]
-                val details = detailsMap[item.id]
-                ScreensaverSlide(
-                    item = item,
-                    details = details,
-                    slideIndex = idx,
-                    intervalMs = intervalMs,
-                    showDetails = config.showDetails,
-                    movieLabel = movieLabel,
-                    showLabel = showLabel
-                )
-            }
-        }
-
-        // Sleek top-right clock + hairline divider + date with subtle OLED burn-in drift.
-        if (clock != null) {
-            val clockShiftX = ((slideIndex % 5) - 2) * 3
-            val clockShiftY = ((slideIndex % 3) - 1) * 2
-            Column(
-                horizontalAlignment = Alignment.End,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 40.dp, end = 52.dp)
-                    .offset(x = clockShiftX.dp, y = clockShiftY.dp)
-                    .width(IntrinsicSize.Max)
-            ) {
-                Row(verticalAlignment = Alignment.Bottom) {
-                    Text(
-                        text = clock.time,
-                        color = Color.White.copy(alpha = 0.92f),
-                        fontSize = 56.sp,
-                        fontWeight = FontWeight.Thin,
-                        letterSpacing = (-1).sp,
-                        maxLines = 1
-                    )
-                    if (clock.amPm != null) {
-                        Text(
-                            text = clock.amPm,
-                            color = Color.White.copy(alpha = 0.72f),
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Light,
-                            letterSpacing = 1.sp,
-                            modifier = Modifier.padding(start = 6.dp, bottom = 9.dp)
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.height(6.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(1.dp)
-                        .background(Color.White.copy(alpha = 0.28f))
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = clock.date,
-                    color = Color.White.copy(alpha = 0.72f),
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Normal,
-                    letterSpacing = 3.sp,
-                    maxLines = 1
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ScreensaverSlide(
-    item: MetaPreview,
-    details: NewLookDetails?,
-    slideIndex: Int,
-    intervalMs: Long,
-    showDetails: Boolean,
-    movieLabel: String,
-    showLabel: String
-) {
-    val context = LocalContext.current
-    val backdropUrl = item.backdropUrl ?: details?.backdrop
-    val logoUrl = item.logo ?: details?.logo
-    var logoFailed by remember(logoUrl) { mutableStateOf(false) }
-
-    // Continue moving during the outgoing 1400ms crossfade so motion never freezes mid-fade.
-    val motion = remember(slideIndex) { Animatable(0f) }
-    LaunchedEffect(slideIndex, intervalMs) {
-        motion.animateTo(
-            targetValue = 1f,
-            animationSpec = tween(durationMillis = (intervalMs + 1_600L).toInt(), easing = LinearEasing)
-        )
-    }
-
-    // Drift metadata slightly per slide for OLED burn-in protection.
-    val driftX = ((slideIndex % 5) - 2) * 3
-    val driftY = ((slideIndex % 3) - 1) * 2
-    val panMode = slideIndex % 4
-
-    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-        if (!backdropUrl.isNullOrBlank()) {
-            AsyncImage(
-                model = remember(backdropUrl) {
-                    ImageRequest.Builder(context)
-                        .data(backdropUrl)
-                        .memoryCacheKey(backdropUrl)
-                        .build()
-                },
-                contentDescription = item.name,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        val p = motion.value
-                        // Minimum scale 1.06 leaves 3% margin on each edge, so +-2% pan never reveals black bars.
-                        val (scale, txFactor, tyFactor) = when (panMode) {
-                            0 -> Triple(lerp(1.06f, 1.13f, p), lerp(-0.018f, 0.018f, p), 0f)
-                            1 -> Triple(lerp(1.13f, 1.06f, p), lerp(0.018f, -0.018f, p), 0f)
-                            2 -> Triple(lerp(1.06f, 1.12f, p), 0f, lerp(0.014f, -0.014f, p))
-                            else -> Triple(lerp(1.12f, 1.06f, p), 0f, lerp(-0.014f, 0.014f, p))
-                        }
-                        scaleX = scale
-                        scaleY = scale
-                        translationX = txFactor * size.width
-                        translationY = tyFactor * size.height
-                    }
-            )
-        }
-
-        // Top, bottom, and left vignette scrims keep clock, logos, and text crisp over bright frames.
+        // Smooth edge scrims for clock and lower-left readability
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(
                     Brush.verticalGradient(
-                        0f to Color.Black.copy(alpha = 0.45f),
-                        0.28f to Color.Transparent,
-                        0.68f to Color.Transparent,
-                        0.82f to Color.Black.copy(alpha = 0.45f),
-                        1f to Color.Black.copy(alpha = 0.88f)
+                        0.0f to Color.Black.copy(alpha = 0.42f),
+                        0.22f to Color.Transparent,
+                        0.52f to Color.Black.copy(alpha = 0.18f),
+                        0.82f to Color.Black.copy(alpha = 0.78f),
+                        1.0f to Color.Black.copy(alpha = 0.92f)
                     )
                 )
         )
@@ -620,173 +385,431 @@ private fun ScreensaverSlide(
                 .fillMaxSize()
                 .background(
                     Brush.horizontalGradient(
-                        0f to Color.Black.copy(alpha = 0.65f),
-                        0.5f to Color.Transparent,
-                        1f to Color.Black.copy(alpha = 0.15f)
+                        0.0f to Color.Black.copy(alpha = 0.80f),
+                        0.46f to Color.Black.copy(alpha = 0.34f),
+                        0.72f to Color.Transparent
                     )
                 )
         )
 
-        if (showDetails) {
-            val isSeries = item.type == ContentType.SERIES ||
-                item.type == ContentType.TV ||
-                item.apiType.equals("series", true)
-            val typeLabel = if (isSeries) showLabel else movieLabel
-            val genre = item.genres.firstOrNull() ?: details?.genres?.firstOrNull()
-            val year = extractYear(item.releaseInfo) ?: extractYear(item.released) ?: extractYear(details?.year)
-            val (rating, isImdb) = resolveScreensaverRating(item, details)
-            val description = item.description ?: details?.overview
+        // Top-right clock & date
+        ScreensaverClock(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 36.dp, end = 48.dp)
+        )
 
+        // Lower-left featured info stack + action bar
+        AnimatedContent(
+            targetState = slide,
+            transitionSpec = {
+                fadeIn(tween(650)) togetherWith fadeOut(tween(350))
+            },
+            contentKey = { it.key },
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(start = 52.dp, bottom = 46.dp, end = 180.dp),
+            label = "screensaverInfo"
+        ) { activeSlide ->
             Column(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(start = 56.dp, bottom = 48.dp, end = 96.dp)
-                    .offset(x = driftX.dp, y = driftY.dp)
-                    .widthIn(max = 580.dp)
+                modifier = Modifier.widthIn(max = 640.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                if (!logoUrl.isNullOrBlank() && !logoFailed) {
-                    AsyncImage(
-                        model = remember(logoUrl) {
-                            ImageRequest.Builder(context)
-                                .data(logoUrl)
-                                .memoryCacheKey(logoUrl)
-                                .build()
-                        },
-                        contentDescription = item.name,
-                        contentScale = ContentScale.Fit,
-                        alignment = Alignment.BottomStart,
-                        onError = { logoFailed = true },
-                        modifier = Modifier
-                            .heightIn(max = 96.dp)
-                            .widthIn(max = 420.dp)
-                    )
-                } else {
-                    Text(
-                        text = item.name,
-                        color = Color.White,
-                        fontSize = 38.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                activeSlide.tag?.let { tag ->
+                    FeaturedTagPill(tag = tag, season = activeSlide.tagSeason)
                 }
 
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = listOfNotNull(typeLabel, genre, year).joinToString("  •  "),
-                        color = Color(0xFFDCDCDC),
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    if (rating != null) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = if (isImdb) "IMDb" else "TMDB",
-                                color = if (isImdb) Color(0xFF000000) else Color.White,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier
-                                    .background(
-                                        color = if (isImdb) Color(0xFFF5C518) else Color(0xFF0D7377),
-                                        shape = RoundedCornerShape(4.dp)
-                                    )
-                                    .padding(horizontal = 5.dp, vertical = 1.dp)
-                            )
-                            Text(
-                                text = rating,
-                                color = Color.White,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
-                }
+                TitleOrClearlogo(
+                    title = activeSlide.item.name,
+                    logoUrl = activeSlide.logoUrl,
+                    slideKey = activeSlide.key
+                )
 
-                if (!description.isNullOrBlank()) {
+                MetadataRow(slide = activeSlide)
+
+                activeSlide.synopsis?.let { synopsis ->
                     Text(
-                        text = description,
-                        color = Color(0xFFC8C8C8),
+                        text = synopsis,
+                        color = Color.White.copy(alpha = 0.80f),
                         fontSize = 15.sp,
                         lineHeight = 21.sp,
                         maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 560.dp)
                     )
                 }
 
-                Spacer(modifier = Modifier.height(2.dp))
+                Spacer(modifier = Modifier.height(6.dp))
+
+                ActionBar(
+                    focusedButton = focusedButton,
+                    inWatchlist = inWatchlist,
+                    watchlistPending = watchlistPending,
+                    watchlistNotice = watchlistNotice
+                )
             }
         }
-    }
-}
 
-private data class ClockDisplay(
-    val time: String,
-    val amPm: String?,
-    val date: String
-)
-
-@Composable
-private fun rememberClockDisplay(): ClockDisplay {
-    val context = LocalContext.current
-    fun formatNow(): ClockDisplay {
-        val now = Date()
-        val locale = Locale.getDefault()
-        val is24h = DateFormat.is24HourFormat(context)
-        val time = SimpleDateFormat(if (is24h) "HH:mm" else "h:mm", locale).format(now)
-        val amPm = if (is24h) null else SimpleDateFormat("a", locale).format(now).uppercase(locale)
-        val date = SimpleDateFormat("EEE, d MMM", locale).format(now).replace(".", "").uppercase(locale)
-        return ClockDisplay(time = time, amPm = amPm, date = date)
-    }
-    var display by remember { mutableStateOf(formatNow()) }
-    LaunchedEffect(context) {
-        while (true) {
-            display = formatNow()
-            val msToNextMinute = 60_000L - (System.currentTimeMillis() % 60_000L) + 250L
-            delay(msToNextMinute)
+        // Bottom-right pagination dots (capped cleanly to 5 visible dots)
+        if (totalSlides > 1) {
+            PaginationDots(
+                activeDot = slideIndex % DOTS_COUNT,
+                dotCount = minOf(totalSlides, DOTS_COUNT),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 52.dp, bottom = 58.dp)
+            )
         }
     }
-    return display
 }
 
-private fun lerp(start: Float, stop: Float, fraction: Float): Float =
-    start + (stop - start) * fraction
+@Composable
+private fun KenBurnsBackdrop(
+    imageUrl: String,
+    motionSeed: Int,
+    modifier: Modifier = Modifier
+) {
+    val progress = remember(imageUrl) { Animatable(0f) }
+    LaunchedEffect(imageUrl) {
+        progress.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = SLIDE_ROTATION_MS.toInt() + 1_500, easing = LinearEasing)
+        )
+    }
 
-private val ScreensaverYearRegex = Regex("""\b(19|20)\d{2}\b""")
+    val zoomIn = motionSeed % 2 == 0
+    val driftRight = (motionSeed / 2) % 2 == 0
 
-private fun extractYear(text: String?): String? = text?.let { ScreensaverYearRegex.find(it)?.value }
-
-private fun resolveScreensaverRating(meta: MetaPreview, details: NewLookDetails?): Pair<String?, Boolean> {
-    val liveImdb = details?.imdbRating
-        ?.takeIf { !it.isNaN() && !it.isInfinite() && it > 0.0 && it <= 10.0 }
-        ?.let { String.format(Locale.US, "%.1f", it) }
-    val metaHasRealImdb = meta.id.looksLikeImdbId() || meta.imdbId.looksLikeImdbId()
-    val metaImdb = meta.imdbRating
-        ?.takeIf { !it.isNaN() && !it.isInfinite() && it > 0f && it <= 10f && metaHasRealImdb }
-        ?.let { String.format(Locale.US, "%.1f", it) }
-    val imdb = liveImdb ?: metaImdb
-    if (imdb != null) return imdb to true
-
-    val fallback = details?.rating
-        ?.takeIf { !it.isNaN() && !it.isInfinite() && it > 0.0 && it <= 10.0 }
-        ?.let { String.format(Locale.US, "%.1f", it) }
-        ?: meta.imdbRating
-            ?.takeIf { !it.isNaN() && !it.isInfinite() && it > 0f && it <= 10f }
-            ?.let { String.format(Locale.US, "%.1f", it) }
-    return fallback to false
+    AsyncImage(
+        model = ImageRequest.Builder(LocalContext.current)
+            .data(imageUrl)
+            .build(),
+        contentDescription = null,
+        contentScale = ContentScale.Crop,
+        modifier = modifier.graphicsLayer {
+            val t = progress.value
+            val scale = if (zoomIn) 1.0f + 0.08f * t else 1.08f - 0.08f * t
+            val driftX = (if (driftRight) 1f else -1f) * (t - 0.5f) * 34f
+            val driftY = (if (zoomIn) -1f else 1f) * (t - 0.5f) * 14f
+            scaleX = scale
+            scaleY = scale
+            translationX = driftX
+            translationY = driftY
+        }
+    )
 }
 
-private fun String?.looksLikeImdbId(): Boolean {
-    if (this.isNullOrBlank()) return false
-    val cleaned = trim()
-        .let { if (it.startsWith("imdb:", ignoreCase = true)) it.substring(5) else it }
-        .substringBefore(':')
-        .trim()
-    return cleaned.startsWith("tt", ignoreCase = true) && cleaned.length > 2 && cleaned.drop(2).all { it.isDigit() }
+@Composable
+private fun ScreensaverClock(modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    var now by remember { mutableStateOf(LocalDateTime.now()) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            now = LocalDateTime.now()
+            val millisUntilNextMinute = ((60 - now.second) * 1000L - now.nano / 1_000_000L).coerceAtLeast(250L)
+            delay(millisUntilNextMinute)
+        }
+    }
+
+    val is24Hour = remember(context) { DateFormat.is24HourFormat(context) }
+    val timeText = remember(now, is24Hour) {
+        val pattern = if (is24Hour) "HH:mm" else "h:mm"
+        now.format(DateTimeFormatter.ofPattern(pattern, Locale.getDefault()))
+    }
+    val dateText = remember(now) {
+        now.format(DateTimeFormatter.ofPattern("EEE, d MMM", Locale.getDefault()))
+            .uppercase(Locale.getDefault())
+    }
+
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.End
+    ) {
+        Text(
+            text = timeText,
+            color = Color.White.copy(alpha = 0.96f),
+            fontSize = 46.sp,
+            fontWeight = FontWeight.Light,
+            letterSpacing = (-1).sp
+        )
+        Box(
+            modifier = Modifier
+                .padding(vertical = 4.dp)
+                .width(72.dp)
+                .height(1.dp)
+                .background(Color.White.copy(alpha = 0.28f))
+        )
+        Text(
+            text = dateText,
+            color = Color.White.copy(alpha = 0.72f),
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            letterSpacing = 1.6.sp
+        )
+    }
+}
+
+@Composable
+private fun FeaturedTagPill(
+    tag: FeaturedTag,
+    season: Int?
+) {
+    val (label, dotColor) = when (tag) {
+        FeaturedTag.COMING_SOON -> (season?.let { "COMING SOON · S$it" } ?: "COMING SOON") to Color(0xFF818CF8)
+        FeaturedTag.NEW_EPISODES -> "NEW EPISODES" to Color(0xFF22D3EE)
+        FeaturedTag.NEW_RELEASE -> "NEW RELEASE" to Color(0xFF34D399)
+        FeaturedTag.TOP_10 -> "TOP 10" to Color(0xFFFBBF24)
+        FeaturedTag.AIRING_NOW -> "AIRING NOW" to Color(0xFF38BDF8)
+        FeaturedTag.HIGHLY_RATED -> "HIGHLY RATED" to Color(0xFFF5C518)
+        FeaturedTag.TRENDING -> "TRENDING" to Color(0xFFE2E8F0)
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(Color(0xFF0E1116).copy(alpha = 0.72f))
+            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
+            .padding(horizontal = 13.dp, vertical = 6.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(dotColor)
+        )
+        Text(
+            text = label,
+            color = Color.White.copy(alpha = 0.94f),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 1.3.sp
+        )
+    }
+}
+
+@Composable
+private fun TitleOrClearlogo(
+    title: String,
+    logoUrl: String?,
+    slideKey: String
+) {
+    var logoFailed by remember(slideKey) { mutableStateOf(false) }
+
+    if (!logoUrl.isNullOrBlank() && !logoFailed) {
+        AsyncImage(
+            model = ImageRequest.Builder(LocalContext.current)
+                .data(logoUrl)
+                .build(),
+            contentDescription = title,
+            contentScale = ContentScale.Fit,
+            alignment = Alignment.CenterStart,
+            onError = { logoFailed = true },
+            modifier = Modifier
+                .heightIn(max = 88.dp)
+                .widthIn(max = 460.dp)
+        )
+    } else {
+        Text(
+            text = title,
+            color = Color.White,
+            fontSize = 40.sp,
+            lineHeight = 44.sp,
+            fontWeight = FontWeight.ExtraBold,
+            letterSpacing = (-0.6).sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun MetadataRow(slide: ScreensaverSlide) {
+    val typeLabel = if (
+        slide.item.apiType.equals("series", ignoreCase = true) ||
+        slide.item.apiType.equals("tv", ignoreCase = true)
+    ) "Show" else "Movie"
+
+    val parts = buildList {
+        add(typeLabel)
+        slide.genres.forEach { add(it) }
+        slide.year?.let { add(it) }
+        slide.runtimeOrSeasons?.let { add(it) }
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        slide.rating?.let { rating ->
+            RatingBadge(rating = rating)
+            Text(
+                text = "•",
+                color = Color.White.copy(alpha = 0.45f),
+                fontSize = 13.sp
+            )
+        }
+        Text(
+            text = parts.joinToString("  •  "),
+            color = Color.White.copy(alpha = 0.86f),
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun RatingBadge(rating: ScreensaverRating) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val (rawRes, widthDp, heightDp) = when (rating.source) {
+        RatingSource.IMDB -> Triple(R.raw.imdb_logo_2016, 36.dp, 18.dp)
+        RatingSource.TMDB -> Triple(R.raw.mdblist_tmdb, 24.dp, 19.dp)
+    }
+    val widthPx = with(density) { widthDp.roundToPx() }
+    val heightPx = with(density) { heightDp.roundToPx() }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        AsyncImage(
+            model = ImageRequest.Builder(context)
+                .data(rawRes)
+                .size(widthPx, heightPx)
+                .build(),
+            contentDescription = if (rating.source == RatingSource.IMDB) "IMDb" else "TMDB",
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.size(width = widthDp, height = heightDp)
+        )
+        Text(
+            text = rating.scoreText,
+            color = Color.White,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold
+        )
+    }
+}
+
+@Composable
+private fun ActionBar(
+    focusedButton: ScreensaverButton,
+    inWatchlist: Boolean,
+    watchlistPending: Boolean,
+    watchlistNotice: String?
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            ScreensaverPillButton(
+                label = "View Details",
+                icon = Icons.Default.PlayArrow,
+                focused = focusedButton == ScreensaverButton.VIEW_DETAILS
+            )
+
+            val watchlistLabel = when {
+                watchlistPending -> "Updating…"
+                inWatchlist -> "In watchlist"
+                else -> "Watchlist"
+            }
+            ScreensaverPillButton(
+                label = watchlistLabel,
+                icon = if (inWatchlist) Icons.Default.Check else Icons.Default.Add,
+                focused = focusedButton == ScreensaverButton.WATCHLIST
+            )
+
+            if (!watchlistNotice.isNullOrBlank()) {
+                Text(
+                    text = watchlistNotice,
+                    color = Color.White.copy(alpha = 0.72f),
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Text(
+            text = "◄ ► Switch  •  ▲ ▼ Browse  •  OK Select  •  Back Close",
+            color = Color.White.copy(alpha = 0.44f),
+            fontSize = 11.sp,
+            letterSpacing = 0.4.sp
+        )
+    }
+}
+
+@Composable
+private fun ScreensaverPillButton(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    focused: Boolean
+) {
+    val bgColor by animateColorAsState(
+        targetValue = if (focused) Color.White else Color(0xFF14181F).copy(alpha = 0.74f),
+        animationSpec = tween(160),
+        label = "pillBg"
+    )
+    val contentColor by animateColorAsState(
+        targetValue = if (focused) Color(0xFF0D0F12) else Color.White.copy(alpha = 0.92f),
+        animationSpec = tween(160),
+        label = "pillFg"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (focused) Color.White else Color.White.copy(alpha = 0.24f),
+        animationSpec = tween(160),
+        label = "pillBorder"
+    )
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(bgColor)
+            .border(1.2.dp, borderColor, RoundedCornerShape(50))
+            .padding(horizontal = 22.dp, vertical = 11.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = contentColor,
+            modifier = Modifier.size(18.dp)
+        )
+        Text(
+            text = label,
+            color = contentColor,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+    }
+}
+
+@Composable
+private fun PaginationDots(
+    activeDot: Int,
+    dotCount: Int,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        repeat(dotCount) { index ->
+            val selected = index == activeDot
+            Box(
+                modifier = Modifier
+                    .height(6.dp)
+                    .width(if (selected) 22.dp else 6.dp)
+                    .clip(CircleShape)
+                    .background(if (selected) Color.White else Color.White.copy(alpha = 0.34f))
+            )
+        }
+    }
 }
