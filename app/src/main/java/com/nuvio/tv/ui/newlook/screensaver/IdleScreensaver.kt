@@ -66,9 +66,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
-import coil.compose.AsyncImage
-import coil.imageLoader
-import coil.request.ImageRequest
+import coil3.SingletonImageLoader
+import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.crossfade
 import com.nuvio.tv.R
 import com.nuvio.tv.core.home.BuiltInRowsRepository
 import com.nuvio.tv.core.home.NewLookDetails
@@ -219,11 +220,14 @@ class IdleScreensaverController {
      * Returns true when the event should be consumed by the screensaver.
      */
     fun shouldConsumeKeyEvent(event: KeyEvent): Boolean {
-        // Leave volume/mute keys untouched so adjusting audio doesn't unexpectedly dismiss.
+        // Leave volume/mute/power keys untouched so adjusting audio or sleeping doesn't get swallowed.
         when (event.keyCode) {
             KeyEvent.KEYCODE_VOLUME_UP,
             KeyEvent.KEYCODE_VOLUME_DOWN,
-            KeyEvent.KEYCODE_VOLUME_MUTE -> return false
+            KeyEvent.KEYCODE_VOLUME_MUTE,
+            KeyEvent.KEYCODE_POWER,
+            KeyEvent.KEYCODE_SLEEP,
+            KeyEvent.KEYCODE_WAKEUP -> return false
         }
 
         return when (event.action) {
@@ -233,7 +237,14 @@ class IdleScreensaverController {
                     dismiss(resetTimer = true)
                     true
                 } else if (event.keyCode in swallowKeyCodes) {
-                    true
+                    if (event.repeatCount > 0) {
+                        true
+                    } else {
+                        // A fresh press arrived without a prior ACTION_UP; release the stale entry.
+                        swallowKeyCodes.remove(event.keyCode)
+                        markInteraction()
+                        false
+                    }
                 } else {
                     markInteraction()
                     false
@@ -429,11 +440,12 @@ private fun IdleScreensaverOverlay(
         // Fetch metadata/logo for the current slide and preload the next slide's artwork + logo
         // so transitions never flash black.
         LaunchedEffect(currentItem?.id, nextItem?.id, widthPx, heightPx) {
+            val imageLoader = SingletonImageLoader.get(context)
             listOfNotNull(currentItem, nextItem).forEach { item ->
                 val cached = enricher.cached(item.id)
                 if (cached != null) detailsMap[item.id] = cached
                 val fetched = if (cached == null || cached.logo == null || cached.imdbRating == null) {
-                    enricher.details(item, withTag = false, topTen = emptySet())
+                    enricher.details(item, withTag = false, topTenIds = emptySet())
                 } else {
                     cached
                 }
@@ -443,7 +455,7 @@ private fun IdleScreensaverOverlay(
                     val nextBackdrop = item.backdropUrl ?: fetched?.backdrop
                     val nextLogo = item.logo ?: fetched?.logo
                     nextBackdrop?.takeIf { it.isNotBlank() }?.let { url ->
-                        context.imageLoader.enqueue(
+                        imageLoader.enqueue(
                             ImageRequest.Builder(context)
                                 .data(url)
                                 .memoryCacheKey(url)
@@ -453,7 +465,7 @@ private fun IdleScreensaverOverlay(
                         )
                     }
                     nextLogo?.takeIf { it.isNotBlank() }?.let { url ->
-                        context.imageLoader.enqueue(
+                        imageLoader.enqueue(
                             ImageRequest.Builder(context)
                                 .data(url)
                                 .memoryCacheKey(url)
@@ -480,6 +492,8 @@ private fun IdleScreensaverOverlay(
                     details = details,
                     slideIndex = idx,
                     intervalMs = intervalMs,
+                    widthPx = widthPx,
+                    heightPx = heightPx,
                     showDetails = config.showDetails,
                     movieLabel = movieLabel,
                     showLabel = showLabel
@@ -546,6 +560,8 @@ private fun ScreensaverSlide(
     details: NewLookDetails?,
     slideIndex: Int,
     intervalMs: Long,
+    widthPx: Int,
+    heightPx: Int,
     showDetails: Boolean,
     movieLabel: String,
     showLabel: String
@@ -572,10 +588,11 @@ private fun ScreensaverSlide(
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         if (!backdropUrl.isNullOrBlank()) {
             AsyncImage(
-                model = remember(backdropUrl) {
+                model = remember(backdropUrl, widthPx, heightPx) {
                     ImageRequest.Builder(context)
                         .data(backdropUrl)
                         .memoryCacheKey(backdropUrl)
+                        .size(widthPx, heightPx)
                         .crossfade(false)
                         .build()
                 },
