@@ -116,6 +116,8 @@ import com.nuvio.tv.ui.components.LocalCardDepthStyle
 import com.nuvio.tv.ui.components.LocalLandscapePosterMode
 import com.nuvio.tv.ui.components.LocalAlwaysBackdropWithLogo
 import com.nuvio.tv.ui.navigation.Screen
+import com.nuvio.tv.ui.newlook.screensaver.IdleScreensaverController
+import com.nuvio.tv.ui.newlook.screensaver.IdleScreensaverHost
 import com.nuvio.tv.ui.membership.LocalMemberAccess
 import com.nuvio.tv.ui.screens.account.AuthQrSignInScreen
 import com.nuvio.tv.ui.screens.addon.EssentialAddonSetupScreen
@@ -252,6 +254,8 @@ open class MainActivity : ComponentActivity() {
     /** True until the first onResume after onCreate completes. */
     private var isFirstResumeAfterCreate = false
 
+    private val idleScreensaverController = IdleScreensaverController()
+
     @OptIn(ExperimentalTvMaterial3Api::class, ExperimentalFoundationApi::class)
     override fun attachBaseContext(newBase: Context) {
         val tag = LocaleCache.localeTag.takeIf { it != LocaleCache.UNSET }
@@ -350,7 +354,7 @@ open class MainActivity : ComponentActivity() {
             val activeProfile = remember(activeProfileId, profiles) {
                 profiles.firstOrNull { it.id == activeProfileId }
             }
-            var profilePinStates by remember { mutableStateOf<Map<Int, Boolean>>(emptyMap()) }
+            var profilePinStates by remember { mutableStateOf>(emptyMap()) }
 
             LaunchedEffect(authState, profiles) {
                 if (authState is AuthState.FullAccount) {
@@ -619,6 +623,7 @@ open class MainActivity : ComponentActivity() {
                         contentColor = contentColorFor(NuvioTheme.colors.Background)
                     )
                 ) {
+                    IdleScreensaverHost(controller = idleScreensaverController) {
                     // Wrap everything in a Box. This prevents any black flash between
                     // profile selection and the home content
                     Box(modifier = Modifier.fillMaxSize()) {
@@ -1142,6 +1147,14 @@ open class MainActivity : ComponentActivity() {
                             modifier = Modifier.graphicsLayer { alpha = splashAlpha }
                         )
                     }
+                    val autoNextOverlayForScreensaver by externalPlaybackTracker.autoNextOverlay.collectAsState()
+                    val screensaverAllowed = startupDestination == StartupDestination.Content &&
+                        !showSplash &&
+                        autoNextOverlayForScreensaver == null
+                    LaunchedEffect(screensaverAllowed) {
+                        idleScreensaverController.setSuppressed(!screensaverAllowed)
+                    }
+                    }
                     }
                 }
                 }
@@ -1164,6 +1177,7 @@ open class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        idleScreensaverController.markInteraction()
         if (::jankStats.isInitialized) jankStats.isTrackingEnabled = true
         memberAccessRepository.refreshIfStale()
         lifecycleScope.launch {
@@ -1202,7 +1216,13 @@ open class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
+        idleScreensaverController.onBackground()
         if (::jankStats.isInitialized) jankStats.isTrackingEnabled = false
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        idleScreensaverController.markInteraction()
     }
 
     // Intercept Back at the Activity level, before any Compose BackHandler, so the auto-next loader
@@ -1220,6 +1240,9 @@ open class MainActivity : ComponentActivity() {
                 if (event.action == KeyEvent.ACTION_UP) longPressBackHeld.value = false
                 return true
             }
+        }
+        if (idleScreensaverController.shouldConsumeKeyEvent(event)) {
+            return true
         }
         if (event.keyCode == KeyEvent.KEYCODE_BACK &&
             externalPlaybackTracker.autoNextOverlay.value != null
