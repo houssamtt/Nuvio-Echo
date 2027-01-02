@@ -354,20 +354,20 @@ open class MainActivity : ComponentActivity() {
             val activeProfile = remember(activeProfileId, profiles) {
                 profiles.firstOrNull { it.id == activeProfileId }
             }
-            var profilePinStates by remember { mutableStateOf>(emptyMap()) }
+            var profilePinStates by remember { mutableStateOf>(emptyMap<Any?, Boolean?>()) }
 
             LaunchedEffect(authState, profiles) {
                 if (authState is AuthState.FullAccount) {
                     profileSyncService.pullProfileLockStates()
                         .onSuccess { profilePinStates = it }
-                        .onFailure { profilePinStates = emptyMap() }
+                        .onFailure { profilePinStates = emptyMap<Any?, Boolean?>() }
                 } else {
-                    profilePinStates = emptyMap()
+                    profilePinStates = emptyMap<Any?, Boolean?>()
                 }
             }
 
             val activeProfileHasPin = remember(activeProfileId, profilePinStates) {
-                profilePinStates[activeProfileId] == true
+                profilePinStates.entries.any { it.key == activeProfileId && it.value == true }
             }
 
             var profileSwitchedManually by remember { mutableStateOf(false) }
@@ -768,6 +768,27 @@ open class MainActivity : ComponentActivity() {
                     val currentRoute = optimisticRoute ?: actualRoute
                     startupDestination = startupDestinationForRoute(actualRoute ?: startDestination)
 
+                    androidx.compose.runtime.DisposableEffect(navController, idleScreensaverController) {
+                        idleScreensaverController.onOpenDetails = { itemId, itemType ->
+                            navController.navigate(
+                                Screen.Detail.createRoute(
+                                    itemId = itemId,
+                                    itemType = itemType
+                                )
+                            ) {
+                                launchSingleTop = true
+                            }
+                        }
+                        onDispose {
+                            idleScreensaverController.onOpenDetails = null
+                        }
+                    }
+
+                    val isOnPlayerScreen = currentRoute?.startsWith("player/") == true
+                    LaunchedEffect(isOnPlayerScreen) {
+                        idleScreensaverController.setPlaybackActive(isOnPlayerScreen)
+                    }
+
                     LaunchedEffect(actualRoute) {
                         optimisticRoute = null
                     }
@@ -1108,9 +1129,9 @@ open class MainActivity : ComponentActivity() {
                             }
                         }
                     }
-                } 
-            } 
-        } 
+                }
+            }
+        }
     }
 
                     LaunchedEffect(startupDestination, startupLoadingState) {
